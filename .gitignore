@@ -10,3 +10,6 @@ wheels/
 .venv
 .env
 data/raw/
+
+# Claude Code project notes (local only, as in the extractor)
+CLAUDE.md
