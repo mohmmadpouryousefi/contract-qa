@@ -1,0 +1,28 @@
+[project]
+name = "contract-qa"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Mohammadtaghi Pouryousefi Koudehi", email = "a12407119@unet.univie.ac.at" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "contract-extractor",
+]
+
+[project.scripts]
+contract-qa = "contract_qa:main"
+
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+contract-extractor = { git = "https://github.com/mohmmadpouryousefi/contract_extractor", rev = "c29bc49" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
