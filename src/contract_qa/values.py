@@ -19,9 +19,11 @@ PERPETUAL = "perpetual"
 class Duration(BaseModel):
     length: float = Field(gt=0, description="Number of units, e.g. 1 for one year")
     unit: Literal["day", "week", "month", "year"]
+    # Required, no default: an answer that leaves it out is invalid (an error with a reason), not silently read as
+    # a single period and marked wrong against "successive 1 year".
     successive: bool = Field(
-        default=False,
-        description="True if the term repeats (renews for successive periods), false for a single renewal")
+        description="Required. True if the period repeats (renews for successive periods), false for a single "
+                    "period; a notice period is always false")
 
 
 @dataclass

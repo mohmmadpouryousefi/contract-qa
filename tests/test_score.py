@@ -2,11 +2,15 @@ import pandas as pd
 import pytest
 
 from contract_qa import score as S
+from contract_qa.answers import FinalAnswer
 from contract_qa.cuad import Contract, Label
 
 CAP = "In no event shall either party's liability exceed the fees paid in the twelve months before the claim."
 LAW = "This Agreement shall be governed by the laws of the State of New York."
 FILLER = "The parties agree to cooperate in good faith on all matters. " * 20
+EXPIRY = "1 April 2009"  # a whole gold clause shorter than MIN_QUOTE_CHARS
+RENEWAL = "This Agreement renews automatically for successive one-year periods."
+RENEWAL_SNIPPET = f"Renewal. <omitted> {RENEWAL}"  # "Renewal." is a short fragment, not a whole clause
 
 
 @pytest.fixture
@@ -18,8 +22,11 @@ def contracts(tmp_path):
 
     no = Label([], "No")
     return {
-        "c1": make("c1", f"1. Term.\n{FILLER}\n7. Liability.  {CAP}\n\n9. Law. {LAW}\n",
-                   {"Cap On Liability": Label([CAP], "Yes"), "Governing Law": Label([LAW], "New York")}),
+        "c1": make("c1", f"1. Term. Ends on {EXPIRY}.\n{FILLER}\n7. Liability.  {CAP}\n\n9. Law. {LAW}\n"
+                         f"10. Renewal. Notices go to the addresses above. {RENEWAL}\n",
+                   {"Cap On Liability": Label([CAP], "Yes"), "Governing Law": Label([LAW], "New York"),
+                    "Expiration Date": Label([EXPIRY], "4/1/2009"),
+                    "Renewal Term": Label([RENEWAL_SNIPPET], "successive 1 year")}),
         "c2": make("c2", f"{FILLER}\n{CAP}\n", {"Cap On Liability": Label([CAP], "Yes"),
                                                   "Governing Law": Label([], None)}),
         "c3": make("c3", FILLER, {"Cap On Liability": no, "Governing Law": Label([], None)}),
@@ -90,6 +97,79 @@ def test_citing_a_whole_section_is_not_correct(contracts):
     part = CAP[:40]  # a piece of the clause is fine
     r = S.score_record(q_set(["c1"]), rec({"kind": "contracts", "doc_ids": ["c1"]}, [("c1", part)]), contracts)
     assert r["correct_citations"] == 1
+
+
+def q_value(subtype, kind, category, alternatives, qid="dev-B02"):
+    return {"qid": qid, "type": "B", "subtype": f"B-{subtype}", "answer_kind": kind, "categories": [category],
+            "gold": {"value": alternatives[0], "alternatives": alternatives}, "doc_id": "c1", "meta": {}}
+
+
+def test_point2_short_quotes_need_min_length_or_a_whole_clause(contracts):
+    """Citing "the" (found inside the right clause) is not a correct citation."""
+    q = q_set(["c1"])
+
+    def cite(quote, question=q, answer=None):
+        answer = answer or {"kind": "contracts", "doc_ids": ["c1"]}
+        return S.score_record(question, rec(answer, [("c1", quote)], qid=question["qid"]), contracts)
+
+    r = cite("the")
+    assert r["located"] == 1 and r["correct_citations"] == 0 and r["cite_recall_num"] == 0
+    assert cite(CAP[:S.MIN_QUOTE_CHARS - 1])["correct_citations"] == 0
+    assert cite(CAP[:S.MIN_QUOTE_CHARS])["correct_citations"] == 1
+    # a whole short gold clause counts exactly as it is, but not a piece of it
+    qe = q_value("Expiration Date", "date", "Expiration Date", [{"year": 2009, "month": 4, "day": 1}])
+    date = {"kind": "date", "value": {"year": 2009, "month": 4, "day": 1}}
+    assert cite(EXPIRY, qe, date)["correct_citations"] == 1
+    assert cite("April 2009", qe, date)["correct_citations"] == 0
+    # a short fragment of an "<omitted>" snippet is not a whole clause
+    qr = q_value("Renewal Term", "duration", "Renewal Term", [{"length": 1, "unit": "year", "successive": True}])
+    one_year = {"kind": "duration", "value": {"length": 1, "unit": "year", "successive": True}}
+    assert cite("Renewal.", qr, one_year)["correct_citations"] == 0
+    assert cite(RENEWAL, qr, one_year)["correct_citations"] == 1
+
+
+def test_point3_combined_questions_need_a_citation_per_category(contracts):
+    """'Governed by New York law and caps liability': citing only the law clause is half the evidence."""
+    q = {**q_set(["c1", "c2"]), "qid": "dev-C03", "type": "C", "subtype": "C-set",
+         "categories": ["Governing Law", "Cap On Liability"]}
+    both = {"kind": "contracts", "doc_ids": ["c1", "c2"]}
+    r = S.score_record(q, rec(both, [("c1", LAW)], qid="dev-C03"), contracts)
+    assert r["correct_citations"] == 1 and (r["cite_recall_num"], r["cite_recall_den"]) == (0, 2)
+    # c2 has a governing-law answer but no clause, so only its cap clause can be (and must be) cited
+    r = S.score_record(q, rec(both, [("c1", LAW), ("c1", CAP), ("c2", CAP)], qid="dev-C03"), contracts)
+    assert r["correct_citations"] == 3 and (r["cite_recall_num"], r["cite_recall_den"]) == (2, 2)
+    # citing the cap clause alone in c1 leaves its law clause uncited
+    r = S.score_record(q, rec(both, [("c1", CAP), ("c2", CAP)], qid="dev-C03"), contracts)
+    assert (r["cite_recall_num"], r["cite_recall_den"]) == (1, 2)
+
+
+def test_point4_successive_is_required(contracts):
+    """Leaving out 'successive' is an invalid answer with a reason, not a silent '1 year' that is marked wrong."""
+    q = q_value("Renewal Term", "duration", "Renewal Term", [{"length": 1, "unit": "year", "successive": True}])
+    r = S.score_record(q, rec({"kind": "duration", "value": {"length": 1, "unit": "year"}}, qid=q["qid"]),
+                       contracts)
+    assert r["problem"].startswith("invalid") and r["correct"] == 0.0
+    r = S.score_record(q, rec({"kind": "duration", "value": {"length": 12, "unit": "month", "successive": True}},
+                              qid=q["qid"]), contracts)
+    assert r["problem"] is None and r["correct"] == 1.0
+    assert "successive" in FinalAnswer.model_json_schema()["$defs"]["Duration"]["required"]
+
+
+def test_point5_counts_report_how_far_off(contracts):
+    qc = {"qid": "dev-C10", "type": "C", "subtype": "C-count", "answer_kind": "count",
+          "categories": ["Cap On Liability"], "gold": {"value": 2}, "doc_id": None, "meta": {"members": ["c1", "c2"]}}
+    r = S.score_record(qc, rec({"kind": "count", "value": 3}, qid="dev-C10"), contracts)
+    assert r["correct"] == 0.0
+    assert (r["count_error"], r["count_abs_error"], r["count_rel_error"]) == (1.0, 1.0, 0.5)
+    r = S.score_record(qc, rec({"kind": "not_found"}, qid="dev-C10"), contracts)  # a count of 0
+    assert (r["count_answered"], r["count_error"], r["count_rel_error"]) == (1.0, -2.0, 1.0)
+    r = S.score_record(qc, rec({"kind": "yes_no", "value": True}, qid="dev-C10"), contracts)  # no number
+    assert r["count_answered"] == 0.0 and pd.isna(r["count_abs_error"])
+    records = [rec({"kind": "count", "value": v}, qid="dev-C10", run=i) for i, v in enumerate((2, 3, 6), 1)]
+    row = S.summarize(S.score_run([qc], records, contracts)).iloc[0]
+    assert row["correct"] == pytest.approx(1 / 3)
+    assert row["count_abs_error"] == pytest.approx(5 / 3) and row["count_rel_error"] == pytest.approx(5 / 6)
+    assert row["count_error"] == pytest.approx(5 / 3) and row["count_answered"] == 1.0
 
 
 def test_value_question(contracts):

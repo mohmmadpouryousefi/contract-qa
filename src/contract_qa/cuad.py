@@ -145,17 +145,22 @@ def find_all(haystack: str, needle: str) -> list[tuple[int, int]]:
     return spans
 
 
-def gold_spans(contract: Contract, categories: list[str]) -> list[tuple[int, int]]:
+def gold_spans(contract: Contract, categories: list[str], whole_only: bool = False) -> list[tuple[int, int]]:
     """Character spans, in normalized text, of every occurrence of every clause part of these categories.
+    whole_only: only snippets that are a single part (no "<omitted>"), i.e. whole clauses, not fragments.
     Raises if a part can't be found: the plan's step-1 check found all 5,431 parts, so a miss is a bug."""
     text = normalized_text(contract.txt_path)
     spans = []
     for cat in categories:
-        for part in snippet_parts(contract.labels[cat].snippets):
-            found = find_all(text, normalize(part))
-            if not found:
-                raise ValueError(f"{contract.doc_id}: {cat} part not found: {part[:80]!r}")
-            spans += found
+        for snippet in contract.labels[cat].snippets:
+            parts = snippet_parts([snippet])
+            if whole_only and len(parts) != 1:
+                continue
+            for part in parts:
+                found = find_all(text, normalize(part))
+                if not found:
+                    raise ValueError(f"{contract.doc_id}: {cat} part not found: {part[:80]!r}")
+                spans += found
     return sorted(set(spans))
 
 

@@ -158,13 +158,22 @@ def test_dev_questions_are_reproducible(facts):
 
 
 def oracle_citation(c: cuad.Contract, categories: list[str]) -> list[dict]:
-    parts = [p for cat in categories for p in cuad.snippet_parts(c.labels[cat].snippets)]
-    parts = [p for p in parts if len(cuad.normalize(p)) <= S.MAX_CITATION_CHARS]
-    return [{"doc_id": c.doc_id, "quote": min(parts, key=len)}] if parts else []
+    """Per category with a clause: its shortest gold part that the scorer accepts as a citation on its own (at
+    most MAX_CITATION_CHARS, and at least MIN_QUOTE_CHARS unless it is a whole clause)."""
+    out = []
+    for cat in categories:
+        ok = []
+        for snippet in c.labels[cat].snippets:
+            parts = cuad.snippet_parts([snippet])
+            ok += [p for p in parts if len(cuad.normalize(p)) <= S.MAX_CITATION_CHARS
+                   and (len(parts) == 1 or len(cuad.normalize(p)) >= S.MIN_QUOTE_CHARS)]
+        if ok:
+            out.append({"doc_id": c.doc_id, "quote": min(ok, key=len)})
+    return out
 
 
 def oracle(q: dict, by_id: dict) -> dict:
-    """The gold answer, with the shortest gold clause part of each cited contract as its citation."""
+    """The gold answer, citing in each contract the shortest acceptable gold part of every category."""
     g, kind = q["gold"], q["answer_kind"]
     if q["type"] == "D":
         return {"answer": {"kind": "not_found"}, "citations": []}

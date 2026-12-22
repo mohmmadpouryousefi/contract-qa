@@ -88,11 +88,34 @@ refuses without `--i-have-committed-the-decision-criteria`, and the tests check 
 
   A citation is correct only when all of the following hold:
   - it is in a contract of the gold answer;
-  - it overlaps the gold spans of the question's categories;
-  - at least `MIN_INSIDE_SHARE` of its characters fall inside those spans;
-  - it is no longer than `MAX_CITATION_CHARS`.
+  - for at least one of the question's categories, judged on that category's spans alone:
+    - it overlaps the gold spans;
+    - at least `MIN_INSIDE_SHARE` of its characters fall inside them;
+  - it is no longer than `MAX_CITATION_CHARS`;
+  - it is at least `MIN_QUOTE_CHARS` = 30 characters long, **or** it is exactly one whole gold clause (a snippet
+    without `<omitted>`).
 
   Citations of ignored contracts are left out.
+- **Minimum quote length (added 2026-12-22).** Before this rule, citing "the" scored as a correct citation, because
+  "the" occurs inside the right clause. The value 30 comes from the labels, not from runs: only 3 of the 2,729
+  whole clauses in the question categories are shorter ("south dakota", "1 april 2009", "contract end:
+  04-01-08"), and those are exempt as whole clauses. Fragments of `<omitted>` snippets ("project.", "during the
+  term,") are not whole clauses and get no exemption.
+- **Citation recall needs one correct citation per category (added 2026-12-22).** A returned gold contract counts as
+  cited only when every category of the question that has a clause in that contract is covered by a correct
+  citation. Before, for "governed by New York law and …", citing only the governing-law clause counted as cited.
+  A category with an answer but no clause (Governing Law, 1 contract) can't be cited, so it isn't required. On
+  the dev questions, citing only one clause per contract now gets recall 0 on C03–C05 and C07, and 11/23 on C06,
+  where Cap and Uncapped Liability often share a clause.
+- **`successive` is required in a duration answer (added 2026-12-22).** It used to default to false, so an answer
+  that left it out was silently read as "1 year" and marked wrong against "successive 1 year" (6 of the 8 dev
+  renewal questions). Leaving it out now makes the final answer invalid, which is scored as an error with the
+  reason in `problem`. A notice period is always `successive: false`.
+- **Counts report how far off they are (added 2026-12-22).** Exact match stays the `correct` metric. Matching
+  exactly, say, 38 of 100 contracts is rare, so every system would likely score near 0 and the metric would say
+  little. Each count row also gets a signed error, an absolute error and a relative error (|pred − gold| / gold;
+  gold ≥ 3). `not_found` counts as 0, as it is an empty set on set questions. Other answer kinds and errors have
+  no number: they are left out of the error means and counted in `count_answered`.
 - **Doc IDs match on the extractor's join key** (`cuad.key`: lowercase letters and digits only; unique across the 200). This applies to answer sets, citations and run-to-run comparison. The IDs are long CUAD file names, so a case or spacing slip in one is a format difference, not a wrong contract or a fabricated citation.
 - **Repeated gold parts:** 28 of the 3,105 parts in the question categories occur more than once in their contract. 6 are short `<omitted>` fragments ("During the Term,", "PROJECT."). Every occurrence counts as gold, as the plan says. The inside-share rule keeps a short fragment from validating a longer quote, so no extra rule is needed.
 - **These two thresholds are PROVISIONAL, to be set on dev:** `MIN_INSIDE_SHARE = 0.5` and `MAX_CITATION_CHARS = 2000`. Gold clause parts have a p99 of 1,455 characters, and only 6 of 3,105 are longer than 2,000.
@@ -101,7 +124,7 @@ refuses without `--i-have-committed-the-decision-criteria`, and the tests check 
   - Stability is pairwise and uses the scorer's matching.
   - The paired bootstrap resamples questions; each question's score is its mean over runs, and only questions every system attempted are used.
   - "cannot_attempt" is excluded and counted, not scored 0. A subtype that a system can't attempt at all stays in the table with its counts.
-- **The end-to-end check** (`tests/test_data.py`): answering every dev question with its gold, citing the shortest gold part, scores 1.0 on every metric, and all of its runs are stable.
+- **The end-to-end check** (`tests/test_data.py`): answering every dev question with its gold scores 1.0 on every metric, and all of its runs are stable. Each contract cites the shortest acceptable gold part of every category of the question.
 
 ## Still open before the freeze (protocol step 3)
 

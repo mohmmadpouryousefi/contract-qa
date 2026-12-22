@@ -23,6 +23,10 @@ from contract_qa.cuad import Contract, find_all, gold_spans, key, normalized_tex
 # Citation thresholds. PROVISIONAL: set on dev runs and committed before the test corpus is run.
 MIN_INSIDE_SHARE = 0.5      # share of a citation's characters that must fall inside gold spans
 MAX_CITATION_CHARS = 2000   # longer citations (whole sections) never count as correct
+# Shorter citations ("the") count only if they are exactly one whole gold clause. Set from the labels, not from
+# runs: 3 of the 2,729 whole clauses in the question categories are shorter ("south dakota", "1 april 2009",
+# "contract end: 04-01-08"); fragments of "<omitted>" snippets ("project.", "during the term,") don't qualify.
+MIN_QUOTE_CHARS = 30
 
 # Metric groups, reported separately and never pooled (plan: "Report per question type")
 GROUPS = {"A": "A", "B-yes_no": "B-yes_no", "C-set": "C-set", "C-count": "C-count"}
@@ -66,12 +70,36 @@ def inside(span: tuple[int, int], gold: list[tuple[int, int]]) -> int:
     return sum(max(0, min(e, ge) - max(s, gs)) for gs, ge in gold)
 
 
-def span_correct(span: tuple[int, int], gold: list[tuple[int, int]]) -> bool:
+def span_correct(span: tuple[int, int], gold: list[tuple[int, int]],
+                 whole: frozenset[tuple[int, int]] = frozenset()) -> bool:
+    """gold: merged gold spans; whole: spans of the whole gold clauses (exempt from MIN_QUOTE_CHARS)."""
     length = span[1] - span[0]
     if length <= 0 or length > MAX_CITATION_CHARS:
         return False
+    if span in whole:
+        return True
+    if length < MIN_QUOTE_CHARS:
+        return False
     hit = inside(span, gold)
     return hit > 0 and hit / length >= MIN_INSIDE_SHARE
+
+
+def covered_categories(spans: list[tuple[int, int]], contract: Contract, categories: list[str]) -> set[str]:
+    """The categories this citation (any of its located spans) correctly cites, each judged on its own spans."""
+    out = set()
+    for cat in categories:
+        gold = merge(gold_spans(contract, [cat]))
+        whole = frozenset(gold_spans(contract, [cat], whole_only=True))
+        if gold and any(span_correct(s, gold, whole) for s in spans):
+            out.add(cat)
+    return out
+
+
+def required_categories(contract: Contract, categories: list[str]) -> set[str]:
+    """Categories a correct answer must cite in this contract: those with a gold clause in it. Combined
+    questions ("governed by New York law and ...") need one correct citation per category; a category with an
+    answer but no clause (e.g. Governing Law of one contract) can't be cited and isn't required."""
+    return {cat for cat in categories if gold_spans(contract, [cat])}
 
 
 # ---------- answers ----------
@@ -124,6 +152,21 @@ def value_correct(q: dict, answer) -> bool:
     raise ValueError(f"unknown answer kind {kind}")
 
 
+def count_error(q: dict, answer) -> dict:
+    """How far off a count is, beside exact match (exactly 38 of 100 is rarely hit, so exact alone says little).
+    not_found is a count of 0, as it is an empty set on set questions; other kinds and errors have no number (NaN)
+    and are counted by count_answered."""
+    gold = q["gold"]["value"]
+    if answer is not None and answer.kind == "count":
+        pred = answer.value
+    elif answer is not None and answer.kind == "not_found":
+        pred = 0
+    else:
+        return {"count_answered": 0.0, "count_error": np.nan, "count_abs_error": np.nan, "count_rel_error": np.nan}
+    return {"count_answered": 1.0, "count_error": float(pred - gold), "count_abs_error": float(abs(pred - gold)),
+            "count_rel_error": abs(pred - gold) / gold}  # gold >= MIN_SET_SIZE, never 0
+
+
 def gold_docs(q: dict) -> set[str]:
     """Keys of the contracts whose clauses a correct citation may quote."""
     if q["type"] == "D":
@@ -168,11 +211,15 @@ def score_record(q: dict, record: dict, contracts: dict[str, Contract]) -> dict:
     else:
         row["correct"] = float(value_correct(q, answer))
         returned_correct = gold_docs(q) if row["correct"] and q["answer_kind"] != "count" else set()
+        if q["answer_kind"] == "count":
+            row.update(count_error(q, answer))
     row["abstained"] = float(answer is not None and answer.kind == "not_found" and q["type"] != "D")
     row["hallucinated"] = float(q["type"] == "D" and not row["correct"] and answer is not None)
 
-    # citations
-    allowed, n, located, fabricated, correct_n, cited_ok = gold_docs(q), 0, 0, 0, 0, set()
+    # citations: a citation is correct if it correctly cites one of the question's categories; a contract counts
+    # as cited (citation recall) only when every category with a clause in it is covered by a correct citation
+    allowed, n, located, fabricated, correct_n = gold_docs(q), 0, 0, 0, 0
+    covered: dict[str, set[str]] = {}
     for c in final.citations if final else []:
         k = key(c.doc_id)
         if k in ignore:
@@ -188,11 +235,13 @@ def score_record(q: dict, record: dict, contracts: dict[str, Contract]) -> dict:
             continue
         located += 1
         if k in allowed:
-            gold = merge(gold_spans(contract, q["categories"]))
-            if any(span_correct(s, gold) for s in spans):
+            cats = covered_categories(spans, contract, q["categories"])
+            if cats:
                 correct_n += 1
-                cited_ok.add(k)
-    with_spans = {k for k in returned_correct if k in by_key and gold_spans(by_key[k], q["categories"])}
+                covered.setdefault(k, set()).update(cats)
+    required = {k: required_categories(by_key[k], q["categories"]) for k in returned_correct if k in by_key}
+    with_spans = {k for k, cats in required.items() if cats}
+    cited_ok = {k for k in with_spans if required[k] <= covered.get(k, set())}
     row.update({"citations": n, "located": located, "fabricated": fabricated, "correct_citations": correct_n,
                 "false_citations": n if q["type"] == "D" else n - correct_n,
                 "cite_recall_num": len(with_spans & cited_ok), "cite_recall_den": len(with_spans)})
@@ -217,7 +266,8 @@ def score_run(questions: list[dict], records: list[dict], contracts: dict[str, C
 # ---------- summaries ----------
 
 def summarize(rows: pd.DataFrame) -> pd.DataFrame:
-    """Per group and subtype: the metric of that type, citation precision and recall, abstentions.
+    """Per group and subtype: the metric of that type, citation precision and recall, abstentions. Counts also get
+    mean absolute and relative error (|pred - gold| / gold) and mean signed error (bias), over runs with a number.
     Means over attempted (question, run); citation precision and recall are pooled over citations within the
     subtype. Subtypes the system couldn't attempt at all stay in the table with their counts only."""
     out = []
@@ -231,6 +281,9 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
         rec.update({"errors": int((g.status != "ok").sum()), "correct": g.correct.mean()})
         if group in ("A", "C-set"):
             rec.update({"f1": g.f1.mean(), "precision": g.precision.mean(), "recall": g.recall.mean()})
+        if group == "C-count":  # how far off, beside exact match; means over runs that gave a number
+            rec.update({"count_answered": g.count_answered.mean(), "count_abs_error": g.count_abs_error.mean(),
+                        "count_rel_error": g.count_rel_error.mean(), "count_error": g.count_error.mean()})
         if group == "D":
             rec["hallucination_rate"] = g.hallucinated.mean()
         else:
