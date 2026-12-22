@@ -83,7 +83,7 @@ Ablations on dev only, kept if they help: reranking on/off; checking flagged fie
 
 ### Protocol (frozen before test)
 
-1. Write the split, question generator, gold derivation, scorer and unit tests. Commit.
+1. Write the split, question generator, gold derivation, scorer and unit tests. Commit. *(Implemented 2026-12-17; rules the plan left open, deviations and the label log are in `notes/gold.md`.)*
 2. Develop and tune all three systems on the **dev corpus only**. Log label errors found on the way, don't fix them.
 3. Before the test run, commit the **decision criteria**. Results are reported **per question type**, never pooled: set F1, exact yes/no, normalized values and counts are different scales. One criterion per type, or one named primary type (A, the cross-contract questions the agent exists for), for example "the agent's A-type F1 is not worse than the per-contract baseline by more than a margin M, at less than a quarter of its cost". **Choose M after seeing the paired CI width on dev runs:** with about 15 A questions per corpus, a margin as tight as 0.03 would almost surely come out inconclusive, and that should be known before the criterion is committed.
 4. Generate the test questions with the same templates and seed, run each system 3 times, score once. Paired bootstrap over questions for every comparison; use the paired difference, not overlapping CIs.

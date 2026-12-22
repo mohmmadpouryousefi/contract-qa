@@ -301,6 +301,11 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "contract-extractor" },
+    { name = "huggingface-hub" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "pydantic" },
+    { name = "rapidfuzz" },
 ]
 
 [package.dev-dependencies]
@@ -310,7 +315,14 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "contract-extractor", git = "https://github.com/mohmmadpouryousefi/contract_extractor?rev=c29bc49" }]
+requires-dist = [
+    { name = "contract-extractor", git = "https://github.com/mohmmadpouryousefi/contract_extractor?rev=c29bc49" },
+    { name = "huggingface-hub", specifier = ">=2.7.0" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "pandas", specifier = ">=3.1.2" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "rapidfuzz", specifier = ">=3.14.7" },
+]
 
 [package.metadata.requires-dev]
 dev = [
@@ -987,6 +999,7 @@ wheels = [
 name = "rapidfuzz"
 version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/52/67/199193b7973df82dae9a6c81c8ad9267b36db3f0e0eeb6c0d66880c2e210/rapidfuzz-4.0.0.tar.gz", hash = "sha256:eb3b2e6f3b2837339960b75bd151c7f782cda7f98b514403bea86c8b395dddde", size = 1975394, upload-time = "2026-12-17T11:25:04.414Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4d/e5/c0396f5a8512924ca98f4f355c63c7b1b65377cb17d74745a94d5320312a/rapidfuzz-4.0.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:8d74836af07cc762da8d8b3c43e60afc33e18da1bc8e5dd8322d5213faef61fb", size = 1667113, upload-time = "2026-12-17T11:22:17.259Z" },
     { url = "https://files.pythonhosted.org/packages/a4/e2/7f40848f8163ca18755f7ca39974aa4a8b4acc2f850adde203aee07bd09e/rapidfuzz-4.0.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:0b657930e626938240c33b6becc8a64765923084460dba4c5d343e8bb1588d00", size = 1317416, upload-time = "2026-12-17T11:22:18.87Z" },
@@ -1078,6 +1091,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/3f/e7/9d264ff5819a44a0018bd2d3acf50379374af3694ed9a33c27824ba4040a/rapidfuzz-4.0.0-cp315-cp315t-win32.whl", hash = "sha256:ac46e0ee4fbcb4366d0bb8ec56a267bf34b9ade305070d40a1c250f3a63f11ba", size = 1217640, upload-time = "2026-12-17T11:24:42.911Z" },
     { url = "https://files.pythonhosted.org/packages/42/f9/200f2d790b1efa99a320ab64e21fffb581ad8a6b1d15e2e0abdbc82e0928/rapidfuzz-4.0.0-cp315-cp315t-win_amd64.whl", hash = "sha256:1a61bf0655ced4e08a40de6b06e9ada411b36bd5eb3e6807ad9cad1580b9e184", size = 2088734, upload-time = "2026-12-17T11:24:44.712Z" },
     { url = "https://files.pythonhosted.org/packages/59/76/71c44c3b6c6016f5856ad323d0ae0049a018fe225982ac337e81e03dd14b/rapidfuzz-4.0.0-cp315-cp315t-win_arm64.whl", hash = "sha256:a7fbdd850625358b418db403f157a4b6eb78828164a3e902ed48b7e669c6e071", size = 1439830, upload-time = "2026-12-17T11:24:46.237Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/39/5b4899db55bec7089aa2cb2cfe4fbd8e4bd59101544a9c24485afd28e5e1/rapidfuzz-4.0.0-pp312-pypy312_pp81-macosx_10_15_x86_64.whl", hash = "sha256:c31c037254ce15924924f55443052a5bf8a09ca86bedbcea3051bd95fe5fa971", size = 1660534, upload-time = "2026-12-17T11:24:55.978Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/b2/5e617f4d90d1e727d92a3c60138aa4e26a7c8c37a32e3cd2db9619a1d0db/rapidfuzz-4.0.0-pp312-pypy312_pp81-macosx_11_0_arm64.whl", hash = "sha256:0c15d98a5d845bd1df0d3736a4c5f6107f571750bf710f9967c775ea52670717", size = 1328983, upload-time = "2026-12-17T11:24:57.814Z" },
+    { url = "https://files.pythonhosted.org/packages/12/b4/cf327b23ad21e7eaf60f23a2518d791ae7be1014bba7e6ee72e06ce5eba5/rapidfuzz-4.0.0-pp312-pypy312_pp81-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ef05940d5f5ac42f50da32a37db107a57ea3ec72b5ec41ed1760303bcc327c80", size = 1537020, upload-time = "2026-12-17T11:24:59.335Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/2c/f649d1d388e85dbf84a0e849f32bb8353b407dd81e0f5317c534a390609e/rapidfuzz-4.0.0-pp312-pypy312_pp81-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3170a6237f02bc4b93c55ae39e4de5f04aaf6cd09f7f62ed71969a932f6bca23", size = 3043709, upload-time = "2026-12-17T11:25:00.991Z" },
+    { url = "https://files.pythonhosted.org/packages/05/50/4ae1a4e5398fc52c5ed7087d28faaea6a7bb471da2e8fb60cf0d8ddce56e/rapidfuzz-4.0.0-pp312-pypy312_pp81-win_amd64.whl", hash = "sha256:194539cf4b7051705c850d68d9a4f5d8240eb975daedf3aecb8a58fa3ca8a12a", size = 2088981, upload-time = "2026-12-17T11:25:02.865Z" },
 ]
 
 [[package]]
