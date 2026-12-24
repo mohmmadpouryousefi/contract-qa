@@ -2,6 +2,7 @@
 
     uv run scripts/run_agent.py --run 1 --limit 5          # show what would run, then stop
     uv run scripts/run_agent.py --run 1 --limit 5 --yes    # run it
+    uv run scripts/run_agent.py --smoke --yes              # the fixed 10-question dev smoke set, as run 0
 
 Writes data/runs/agent__{model}__{prompt}/{corpus}_run{n}.jsonl, one record per line. Resumable: questions already
 in the file are skipped. If the API still fails after its retries (e.g. a quota), the run stops without writing that
@@ -23,19 +24,28 @@ from contract_qa.gemini import DEFAULT_MODEL, GeminiClient
 from contract_qa.questions import VERSION
 from contract_qa.tools import Tools
 
+SMOKE = Path("data/questions/smoke_dev_v1.json")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--questions", type=Path, default=Path(f"data/questions/dev_{VERSION}.jsonl"))
-    parser.add_argument("--run", type=int, required=True)
+    parser.add_argument("--run", type=int)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--limit", type=int, help="only the first N questions not yet done")
     parser.add_argument("--qids", nargs="+", help="only these questions")
+    parser.add_argument("--smoke", type=Path, nargs="?", const=SMOKE, help="only the smoke set's questions, as run 0")
     parser.add_argument("--sleep", type=float, default=0.0, help="seconds between API calls (rate limits)")
     parser.add_argument("--yes", action="store_true", help="start the run (costs API calls)")
     parser.add_argument("--i-have-committed-the-decision-criteria", dest="confirmed", action="store_true")
     args = parser.parse_args()
     load_dotenv()
+    if args.smoke:
+        if args.qids or (args.run not in (None, 0)):
+            parser.error("--smoke is run 0 over the smoke set; don't combine it with --qids or another --run")
+        args.qids, args.run = json.loads(args.smoke.read_text(encoding="utf-8"))["qids"], 0
+    if args.run is None:
+        parser.error("give --run N, or --smoke")
 
     questions = [json.loads(line) for line in args.questions.read_text(encoding="utf-8").splitlines()]
     corpora = {q["corpus"] for q in questions}

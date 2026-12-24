@@ -2,7 +2,8 @@
 
 Protocol step 2 starts here: the clause table, the extracted-fields table and a command-line agent with the three
 read tools (plan: "Three tools, first as plain Python driven from the command line"). Built and tested with no
-API calls; nothing has been run on a question yet. Everything below is tuned on dev only.
+API calls, then run on a 3-question dev smoke set with agent v1 and v2 (results below). Everything here is tuned on dev
+only. The next steps are in `TODO.md` (review of 2026-12-24 at `4359681`).
 
 ## Storage (`docker-compose.yml`, `db.py`, `scripts/build_db.py`)
 
@@ -184,17 +185,86 @@ behaviour is not kept.
   - copy each quote exactly from one passage: no "...", no joining, no rewording, the right doc_id;
   - for "which contracts" questions, look at every matching contract.
 
+## v2 result of dev smoke run 0 (2026-12-24)
+
+Same 3 dev questions as the v1 run, one run each. Records: `data/runs/agent__gemini-3.5-flash-lite__{v1,v2}/dev_run0.jsonl`.
+
+| | v1 | v2 |
+|---|---|---|
+| A01: contracts found (of 73) | 14 | 2 |
+| A01: recall / F1 | 0.19 / 0.32 | 0.03 / 0.05 |
+| A01: cost | $0.023 | $0.057 |
+| A01: fabricated quotes | 2 of 14 | 0 of 2 |
+| B09, B17 | both correct | both correct |
+| Whole run | 16 calls, $0.034 | 17 calls, $0.064 |
+
+**Diagnosis of the A01 drop:**
+- **The first search already had most of the answer.** v2's first call was `one_per_contract` with "assignment
+  consent notice third party". It returned all 73 gold contracts. For 37 of them the excerpt overlapped the labelled
+  clause, and for 33 the excerpt itself would have been a correct citation (scorer's rules; measured afterwards on
+  all 100 dev contracts, labels used for diagnosis only). The review found about the same on a sample of 50
+  contracts: 23 of the 38 correct ones.
+- **The model didn't use it.** It opened two contracts and answered with only those two, after 10 turns and 180k
+  input tokens. The search and coverage fixes worked, but the model's strategy doesn't scale to 73 contracts.
+- **This is one run per version,** so part of the drop may be noise.
+- A rarity-ranked search plus a prompt for cross-contract questions was tried afterwards. It is shelved on the
+  local branch `shelved/rarity-search` (dev mean AP 0.630 → 0.648 with the A question texts as queries), to be
+  measured with `eval_search.py` before search changes are considered (TODO step 7). `TODO.md` plans agent v3 as a
+  `check_contracts` tool instead, where code goes through every contract.
+
+## Search measured without the model (TODO step 2, 2026-12-24)
+
+`uv run scripts/eval_search.py [--set question] [--match all] [--by-category]`, no API calls.
+- **Method:** for every A category and every dev contract labelled Yes for it, search that contract alone with the
+  category's query. A hit is one of the top k chunks overlapping a CUAD clause span of the category, by the scorer's
+  `locate` and gold spans. A contract with no matching chunk counts as a miss.
+- **Labels:** used in this script only, for measurement. The agent, the tools and the database never see them.
+- **Queries:** the committed list `data/search/queries_v1.json`, hand-written from the CUAD category descriptions
+  before anything was measured with it. One short query of typical words per category. Every search change is
+  compared on these same queries; a new list gets a new version.
+
+**Starting point** (agent v2 search, dev, 547 category–contract pairs, 15 categories):
+
+| Queries | top 1 | top 3 | top 5 |
+|---|---|---|---|
+| `queries_v1` keywords, `match="any"` | 59% | 79% | 86% |
+| the A question texts, `match="any"` | 37% | 59% | 68% |
+| `queries_v1` keywords, `match="all"` | 24% | 30% | 32% |
+
+- **Close to the review's sample:** 61% / 77% / 84% on 50 contracts, with its own hand-written queries.
+- **Weakest at top 5** (keywords, "any"): Ip Ownership Assignment 68%, Minimum Commitment 70%, Post-Termination
+  Services 71%, Non-Compete 74%, Change Of Control 80%. The review found Non-Compete worst with its queries (2 of
+  10).
+- **Strongest:** Anti-Assignment 99%, Insurance 97%, Non-Transferable License 96%, Audit Rights 95%.
+- **Long question-style queries do much worse than keywords** (top 5: 68% vs 86%). This fits the agent's long
+  first query in run 0.
+- **`match="all"` with several keywords mostly fails,** because every word must occur in the same chunk.
+- The review found that `ts_rank_cd` instead of `ts_rank` made no real difference.
+
+## Fixed smoke set and scoring (TODO step 3, 2026-12-24)
+
+- **The smoke set:** `data/questions/smoke_dev_v1.json` is the same 10 dev questions for every agent version:
+  - A01, A08, A14: a large set, a medium set, weak search (Non-Compete);
+  - C03, C08: combined conditions, a count;
+  - B04, B09, B17: a "no" answer, governing law, renewal term;
+  - D03, D07: not found.
+- **Running it:** `run_agent.py --smoke` runs it as run 0. For v2 that resumes run 0: 3 done, 7 to run.
+- **Scoring:** `uv run scripts/score_run.py FILE...` scores run files with the frozen scorer. It prints the
+  per-type summary (never pooled), calls and cost, and a per-question table side by side. By default a file is
+  scored on the questions it has records for; `--all` scores every question, and missing ones count as errors.
+
 ## Cost
 
-There is no measured cost yet. `agent.cost_ceiling_usd` gives the worst case: 15 turns, each adding 4 results of
+**Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the
+cross-contract A01. `agent.cost_ceiling_usd` gives the worst case: 15 turns, each adding 4 results of
 the maximum size, the whole history sent every turn, and 2k output tokens per turn assumed. That comes to **$1.41
 per question** at flash-lite prices, and $4.22 for 3 questions. The fixed part (system prompt + tool specs) is about
-1.9k tokens. A heavy but realistic question, 6 turns with about 5k tokens of results each, would cost about
-**$0.05**. The first smoke run replaces these guesses with measured numbers.
+1.9k tokens. The estimate before any run was about **$0.05** for a heavy question (6 turns with about 5k tokens of
+results each), and v2's A01 came close at $0.057.
 
 ## Still open
 
-- A smoke run on a few dev questions, which needs `GEMINI_API_KEY` in this repo's `.env` and your OK.
+See `TODO.md` for the order.
 - Search ranking, and the vector-search stage (an embedding run of about 8.8k dev chunks needs your OK and a cost
   estimate first).
 - The two baselines (long-context per contract, fields only) on the same records format.

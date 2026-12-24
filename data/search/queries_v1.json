@@ -1,0 +1,21 @@
+{
+  "version": "v1",
+  "note": "Hand-written on 2026-12-24 from the CUAD category descriptions (notes/plan.md), before any search was measured with them. One short query of words typical of the clause per A category. Every search change is compared on these same queries (scripts/eval_search.py); a new query list gets a new version, this one is never edited.",
+  "queries": {
+    "Anti-Assignment": "assign assignment consent",
+    "Cap On Liability": "liability exceed limitation aggregate",
+    "License Grant": "grants license",
+    "Audit Rights": "audit books records inspect",
+    "Termination For Convenience": "terminate convenience without cause notice",
+    "Post-Termination Services": "after termination expiration survive transition",
+    "Insurance": "insurance policy coverage insured",
+    "Exclusivity": "exclusive exclusively",
+    "Minimum Commitment": "minimum purchase order quantity",
+    "Revenue/Profit Sharing": "royalty revenue profit share percent",
+    "Non-Transferable License": "license non-transferable transferable sublicense",
+    "Ip Ownership Assignment": "intellectual property ownership assigns owns",
+    "Change Of Control": "change of control merger acquisition",
+    "Non-Compete": "compete competing competitive",
+    "Uncapped Liability": "liability unlimited exclusion indemnification gross negligence"
+  }
+}

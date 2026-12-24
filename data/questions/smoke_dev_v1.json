@@ -1,0 +1,17 @@
+{
+  "version": "v1",
+  "note": "The fixed dev smoke set (TODO.md step 3, 2026-12-24): the same 10 questions for every agent version, run as run 0 (scripts/run_agent.py --smoke). Earlier smoke runs (v1, v2) used only A01, B09 and B17. Never edited; a new set gets a new version.",
+  "qids": ["dev-A01", "dev-A08", "dev-A14", "dev-C03", "dev-C08", "dev-B04", "dev-B09", "dev-B17", "dev-D03", "dev-D07"],
+  "why": {
+    "dev-A01": "A, large set (Anti-Assignment, 73 contracts)",
+    "dev-A08": "A, medium set (Exclusivity, 34)",
+    "dev-A14": "A, weak search (Non-Compete, 23)",
+    "dev-C03": "C, combined conditions (New York law and Change of Control, 5)",
+    "dev-C08": "C, count (IP Ownership Assignment, 25)",
+    "dev-B04": "B, a 'no' answer (Audit Rights)",
+    "dev-B09": "B, governing law",
+    "dev-B17": "B, renewal term (successive)",
+    "dev-D03": "D, not found (Renewal Term)",
+    "dev-D07": "D, not found (Expiration Date)"
+  }
+}
