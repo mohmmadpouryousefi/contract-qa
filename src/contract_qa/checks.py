@@ -2,7 +2,8 @@
 
 The agent chooses the criterion and the search words; code goes through the contracts, so none is forgotten.
 tools.Tools.check_contracts takes each contract's TOP_K best chunks for the query (full chunk text) and gives them to
-a Checker, which asks the model about BATCH contracts per call (structured output, like baseline.read_contract):
+a Checker, which asks the model about BATCH contracts per call, up to DEFAULT_WORKERS calls in parallel (structured
+output, like baseline.read_contract):
 meets yes/no, and a verbatim quote. Contracts with no matching chunk are not sent (reported as no_match).
 
 Verdicts are cached per (run, qid, check prompt version, model, batch size, criterion, query, doc_id), in a JSONL
@@ -13,6 +14,7 @@ resumed.
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from contract_extractor.pricing import cost_usd
@@ -21,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 
 TOP_K = 5             # chunks per contract shown to the model
 DEFAULT_BATCH = 1     # contracts per model call
+DEFAULT_WORKERS = 8   # model calls in parallel (threads); changes no verdict
 MAX_CHECKS = 4        # check_contracts calls per question (2 conditions, each with one recheck)
 CHECK_VERSION = "c1"  # the check prompt; part of the cache key
 OUTPUT_TOKENS_EST = 150  # per contract, for the cost ceiling only
@@ -85,8 +88,10 @@ def prompt(criterion: str, group: list[tuple[str, list[dict]]]) -> str:
 
 
 class Checker:
-    def __init__(self, client, batch: int = DEFAULT_BATCH, cache_path: Path | None = None, run: int | None = None):
+    def __init__(self, client, batch: int = DEFAULT_BATCH, cache_path: Path | None = None, run: int | None = None,
+                 workers: int = DEFAULT_WORKERS):
         self.client, self.batch, self.cache_path, self.run = client, max(1, int(batch)), cache_path, run
+        self.workers = max(1, int(workers))
         self.cache: dict[str, dict] = {}
         if cache_path is not None and cache_path.exists():
             for line in cache_path.read_text(encoding="utf-8").splitlines():
@@ -104,50 +109,81 @@ class Checker:
             with self.cache_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"key": key, "verdict": verdict}) + "\n")
 
+    def _call(self, criterion: str, labels: dict[str, str], chunks_by_doc: dict[str, list[dict]]):
+        """One model call for one group (run in a worker thread): (response, usage). Doesn't touch the cache."""
+        config = types.GenerateContentConfig(system_instruction=SYSTEM, response_mime_type="application/json",
+                                             response_json_schema=schema_for(list(labels)))
+        text = prompt(criterion, [(label, chunks_by_doc[d]) for label, d in labels.items()])
+        t0 = time.perf_counter()
+        response = self.client.generate([text], config)
+        u = response.usage_metadata
+        usage = {"input_tokens": (u.prompt_token_count or 0) if u else 0,
+                 "output_tokens": (u.candidates_token_count or 0) if u else 0,
+                 "thinking_tokens": (u.thoughts_token_count or 0) if u else 0}
+        usage["cost_usd"] = cost_usd({"model": self.client.model, **usage}) or 0.0
+        usage["wall_s"] = round(time.perf_counter() - t0, 2)
+        return response, usage
+
+    @staticmethod
+    def _verdicts(labels: dict[str, str], response, usage: dict) -> dict[str, dict]:
+        """doc_id -> verdict for one group's response; usage and calls are each contract's share."""
+        share = {k: v / len(labels) for k, v in usage.items()}
+        got, error = {}, None
+        try:
+            parsed = Verdicts.model_validate_json(response.text or "").verdicts
+            for v in parsed:
+                if v.contract in labels and v.contract not in got:
+                    got[v.contract] = v
+            if len(labels) == 1 and len(parsed) == 1 and not got:  # one contract: its verdict, whatever label
+                got["C1"] = parsed[0]
+        except ValidationError as e:
+            error = f"invalid response: {e.errors()[0]['msg']}"
+        out = {}
+        for label, doc_id in labels.items():
+            v = got.get(label)
+            out[doc_id] = {"meets": v.meets if v else None, "quote": v.quote if v and v.meets else None,
+                           "error": None if v else (error or "no verdict for this contract"),
+                           "usage": share, "calls": 1 / len(labels)}
+        return out
+
     def judge(self, qid, criterion: str, query: str, chunks_by_doc: dict[str, list[dict]]) -> dict[str, dict]:
         """doc_id -> {meets (bool, or None if no verdict), quote, error, usage, calls, cached}. usage and calls are
-        this contract's share of its model call."""
-        out = {}
-        todo = []
+        this contract's share of its model call.
+
+        The calls run in up to `workers` threads; verdicts are parsed and cached in this (the main) thread as each
+        call finishes. If a call fails (the API failing after the client's retries), calls not yet started are
+        cancelled, the ones running are waited for and their verdicts cached, then CheckAPIError is raised, so a
+        resumed question pays only for what is missing."""
+        out, todo = {}, []
         for doc_id in chunks_by_doc:
             k = self.key(qid, criterion, query, doc_id)
             if k in self.cache:
                 out[doc_id] = {**self.cache[k], "cached": True}
             else:
                 todo.append(doc_id)
-        for i in range(0, len(todo), self.batch):
-            group = todo[i:i + self.batch]
-            labels = {f"C{j + 1}": d for j, d in enumerate(group)}
-            config = types.GenerateContentConfig(system_instruction=SYSTEM, response_mime_type="application/json",
-                                                 response_json_schema=schema_for(list(labels)))
-            text = prompt(criterion, [(label, chunks_by_doc[d]) for label, d in labels.items()])
-            t0 = time.perf_counter()
+        groups = [{f"C{j + 1}": d for j, d in enumerate(todo[i:i + self.batch])}
+                  for i in range(0, len(todo), self.batch)]
+        failure = None
+        if groups:
+            pool = ThreadPoolExecutor(max_workers=min(self.workers, len(groups)))
             try:
-                response = self.client.generate([text], config)
-            except Exception as e:  # the API failing after the client's retries: stop the run
-                raise CheckAPIError(f"{type(e).__name__}: {e}") from e
-            u = response.usage_metadata
-            usage = {"input_tokens": (u.prompt_token_count or 0) if u else 0,
-                     "output_tokens": (u.candidates_token_count or 0) if u else 0,
-                     "thinking_tokens": (u.thoughts_token_count or 0) if u else 0}
-            usage["cost_usd"] = cost_usd({"model": self.client.model, **usage}) or 0.0
-            usage["wall_s"] = round(time.perf_counter() - t0, 2)
-            share = {k: v / len(group) for k, v in usage.items()}
-            got, error = {}, None
-            try:
-                parsed = Verdicts.model_validate_json(response.text or "").verdicts
-                for v in parsed:
-                    if v.contract in labels and v.contract not in got:
-                        got[v.contract] = v
-                if len(labels) == 1 and len(parsed) == 1 and not got:  # one contract: its verdict, whatever label
-                    got["C1"] = parsed[0]
-            except ValidationError as e:
-                error = f"invalid response: {e.errors()[0]['msg']}"
-            for label, doc_id in labels.items():
-                v = got.get(label)
-                verdict = {"meets": v.meets if v else None, "quote": v.quote if v and v.meets else None,
-                           "error": None if v else (error or "no verdict for this contract"),
-                           "usage": share, "calls": 1 / len(group)}
-                self._store(self.key(qid, criterion, query, doc_id), verdict)
-                out[doc_id] = {**verdict, "cached": False}
-        return out
+                futures = {pool.submit(self._call, criterion, labels, chunks_by_doc): labels for labels in groups}
+                for future in as_completed(futures):
+                    if future.cancelled():
+                        continue
+                    try:
+                        response, usage = future.result()
+                    except Exception as e:  # noqa: BLE001  re-raised below, after the finished calls are saved
+                        if failure is None:
+                            failure = e
+                            for f in futures:
+                                f.cancel()
+                        continue
+                    for doc_id, verdict in self._verdicts(futures[future], response, usage).items():
+                        self._store(self.key(qid, criterion, query, doc_id), verdict)
+                        out[doc_id] = {**verdict, "cached": False}
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        if failure is not None:
+            raise CheckAPIError(f"{type(failure).__name__}: {failure}") from failure
+        return {d: out[d] for d in chunks_by_doc}

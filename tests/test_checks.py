@@ -2,6 +2,8 @@
 
 import json
 import re
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +13,8 @@ from contract_qa import agent, checks
 from contract_qa.agent import ToolCall, Turn
 from contract_qa.answers import FinalAnswer
 from contract_qa.checks import CheckAPIError, Checker
+from contract_qa.gemini import gemini_schema
+from contract_qa.questions import NOTICE_SET, PREDICATES, RENEWAL_SET, VALUE_TEMPLATES
 from contract_qa.tools import Tools
 
 CONSENT = "Neither party may assign this Agreement without the prior written consent of the other party."
@@ -30,13 +34,22 @@ class Judge:
     quote is that passage, or a forced quote for some labels."""
     model = "gemini-3.5-flash-lite"
 
-    def __init__(self, forced_quotes=None, drop=(), text=None, fail=False):
+    def __init__(self, forced_quotes=None, drop=(), text=None, fail=False, fail_on=None, delay=0.0):
         self.calls, self.forced, self.drop, self.text, self.fail = [], forced_quotes or {}, set(drop), text, fail
+        self.fail_on, self.delay, self.lock, self.running, self.most = fail_on, delay, threading.Lock(), 0, 0
 
     def generate(self, contents, config):
-        if self.fail:
-            raise RuntimeError("429 quota")
         prompt = contents[0]
+        with self.lock:
+            self.running += 1
+            self.most = max(self.most, self.running)
+        try:
+            time.sleep(self.delay)
+            if self.fail or (self.fail_on and self.fail_on in prompt):
+                raise RuntimeError("429 quota")
+        finally:
+            with self.lock:
+                self.running -= 1
         self.calls.append(prompt)
         word = re.search(r"Criterion: .*?(\w+)\s*$", prompt.splitlines()[0]).group(1).lower()
         verdicts = []
@@ -241,3 +254,76 @@ def test_a_repeated_check_in_one_question_is_paid_once():
     t.check_contracts("requires consent", "consent")  # same criterion and query: cached, not counted again
     state = t.end()
     assert state["calls"] == 2 and state["usage"]["input_tokens"] == 2000 and "counted" not in state
+
+
+# ---------- v4 ----------
+
+def phrases(text: str, n: int = 3) -> set[str]:
+    words = re.findall(r"[a-z0-9']+", text.lower().replace("\u2019", "'"))
+    return {" ".join(words[i:i + n]) for i in range(len(words) - n + 1)}
+
+
+TEMPLATE_PHRASES = set().union(*(phrases(t) for t in [*PREDICATES.values(), RENEWAL_SET, NOTICE_SET,
+                                                       *(t for _, t in VALUE_TEMPLATES.values())]))
+
+
+def model_facing_text(version: str) -> str:
+    specs = agent.tool_specs(version)
+    return "\n".join([agent.SYSTEM_PROMPTS[version], checks.SYSTEM, json.dumps(specs),
+                      json.dumps([gemini_schema(t["parameters"]) for t in specs])])
+
+
+def test_v4_prompt_and_tools_share_no_phrase_with_the_question_templates():
+    """No 3 consecutive words of a question predicate or template appear in what the v4 model reads (prompt, tool
+    specs as sent to Gemini, the check prompt); v3's examples did (the test would have caught them)."""
+    assert phrases(model_facing_text("v4")) & TEMPLATE_PHRASES == set()
+    assert phrases(model_facing_text("v3")) & TEMPLATE_PHRASES  # v3's example criterion, the C03-style example
+    v4 = model_facing_text("v4").lower()
+    for gone in ["new york", "accuray", "limitation of liability", "change of control", "distribution agreement",
+                 "assign assignment"]:
+        assert gone not in v4, gone
+    assert "arbitration" in v4 and "force majeure" in v4
+
+
+def test_v4_is_v3_with_only_the_examples_changed():
+    assert agent.AGENT_VERSION == "v4" and "v4" in agent.CHECK_VERSIONS
+    assert [t["name"] for t in agent.tool_specs("v4")] == [t["name"] for t in agent.tool_specs("v3")]
+    assert len(agent.SYSTEM_PROMPTS["v4"]) - len(agent.SYSTEM_PROMPTS["v3"]) < 0  # two examples shortened
+    assert "New York" in json.dumps(agent.tool_specs("v3")) and "change of control" in agent.SYSTEM_PROMPTS["v3"]
+    with pytest.raises(AssertionError, match="exactly once"):
+        agent.edited({"a": "x x"}, [("x", "y")])
+
+
+def test_calls_run_in_parallel_and_the_cache_is_written_by_the_main_thread(tmp_path, monkeypatch):
+    judge = Judge(delay=0.05)
+    checker = Checker(judge, cache_path=tmp_path / "c.jsonl", run=1, workers=3)
+    writers = []
+    store = checker._store
+    monkeypatch.setattr(checker, "_store", lambda k, v: (writers.append(threading.current_thread()), store(k, v)))
+    t = LocalTools(checker)
+    t.begin("dev-A01")
+    out = t.check_contracts("requires party", "party fees supplier term")  # all 4 contracts match
+    assert out["judged"] == 4 and len(judge.calls) == 4
+    assert 1 < judge.most <= 3
+    assert writers and all(w is threading.main_thread() for w in writers)
+    assert len((tmp_path / "c.jsonl").read_text().splitlines()) == 4
+    assert [v["doc_id"] for v in t.qstate["checks"]["K1"]["verdicts"]] == ["a", "b", "c", "d"]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_a_failed_call_saves_the_finished_verdicts_then_raises(tmp_path, workers):
+    cache = tmp_path / "c.jsonl"
+    failing = Judge(fail_on="Fees are due", delay=0.02)  # contract c's call fails
+    t = LocalTools(Checker(failing, cache_path=cache, run=1, workers=workers))
+    t.begin("dev-A01")
+    with pytest.raises(CheckAPIError, match="429"):
+        t.check_contracts("requires party", "party fees supplier term")
+    saved = {json.loads(json.loads(line)["key"])[-1] for line in cache.read_text().splitlines()}
+    assert "c" not in saved and {"a", "b"} <= saved  # d too if it started before the cancel (a race; either is fine)
+    if workers == 4:
+        assert saved == {"a", "b", "d"}  # all four ran at once: every finished call is saved
+    resumed = Judge()
+    t = LocalTools(Checker(resumed, cache_path=cache, run=1, workers=workers))
+    t.begin("dev-A01")
+    assert t.check_contracts("requires party", "party fees supplier term")["judged"] == 4
+    assert len(resumed.calls) == 4 - len(saved)  # only what is missing is paid again

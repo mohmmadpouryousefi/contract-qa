@@ -25,7 +25,10 @@ from contract_qa.tools import CHECK_SPEC, FINAL_FROM_CHECKS_SPEC, TOOL_SPECS, To
 # match counts, quotes checked against the cited contract before an answer is accepted, prompt on exact quotes.
 # v3: check_contracts (code goes through every contract, a model judges each one's best chunks) and
 # final_answer_from_checks (code builds the answer from the checks: intersection, counting, citations).
-AGENT_VERSION = "v3"
+# v4: v3 with every example that matched a question template (or named a dev contract a question asks about)
+# replaced by topics CUAD doesn't label (arbitration, force majeure); v3's run 0 showed the model copying the example
+# query. Checks run in parallel (checks.DEFAULT_WORKERS), which changes no verdict.
+AGENT_VERSION = "v4"
 MAX_STEPS = 15            # model turns per question
 MAX_INVALID_FINALS = 2    # invalid final answers tolerated (each is sent back with the error)
 MAX_QUOTE_RETRIES = 1     # final answers sent back because a quote isn't in its contract; then accepted as given
@@ -101,11 +104,63 @@ FINAL_ANSWER_SPEC = {
     "description": "Give the final structured answer with its citations. Call it once, at the end.",
     "parameters": FinalAnswer.model_json_schema(),
 }
-CHECK_VERSIONS = {"v3"}  # versions with check_contracts
+CHECK_VERSIONS = {"v3", "v4"}  # versions with check_contracts
+
+
+def edited(value, edits: list[tuple[str, str]]):
+    """A copy of a prompt or spec (nested dicts, lists, strings) with each (old, new) replaced; every old must occur
+    exactly once in all of it, so an edit can't silently miss or hit twice."""
+    hits = dict.fromkeys(range(len(edits)), 0)
+
+    def walk(v):
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, str):
+            for i, (old, new) in enumerate(edits):
+                hits[i] += v.count(old)
+                v = v.replace(old, new)
+        return v
+
+    out = walk(value)
+    bad = [edits[i][0][:60] for i, n in hits.items() if n != 1]
+    assert not bad, f"edits that didn't apply exactly once: {bad}"
+    return out
+
+
+# v4: examples in the prompt and tools that matched question templates, replaced (tests/test_checks.py checks that no
+# 3-word phrase of a template is left).
+V4_PROMPT_EDITS = [
+    ("""condition of the question; for example "governed by New York law and with a change of control clause" is two
+  checks.""", """condition of the question; for example "with an arbitration clause and a force majeure clause" is two
+  checks."""),
+    ("""A question may name a contract by its type and parties ("the distribution agreement between X and Y"). Find it
+from""", """A question may name a contract by its document type and its parties. Find it
+from"""),
+]
+V4_SPEC_EDITS = [
+    ("""e.g.
+  'ACCURAYINC_09_01_2010-EX-10.31-DISTRIBUTOR AGREEMENT'""", """e.g.
+  'EXAMPLECO_01_02_2003-EX-10.1-SUPPLY AGREEMENT' (an invented one)"""),
+    ("e.g. '{new york}'", "e.g. '{england}'"),
+    ("e.g. 'limitation of liability'", "e.g. 'force majeure'"),
+    ("""e.g. 'requires a party's consent or notice for the contract to be assigned to a third party'""",
+     "e.g. 'requires disputes to be settled by arbitration'"),
+    ("e.g. 'assign assignment consent transfer'", "e.g. 'arbitration arbitrator arbitral tribunal'"),
+    ("US state or country name, e.g. 'New York'", "US state or country name, e.g. 'England'"),
+    # values.Duration's wording shares 3 words with NOTICE_SET, the notice template and Minimum Commitment
+    ("Number of units, e.g. 1 for one year", "How many units, e.g. 1 for one year"),
+    ("; a notice period is always false", "; always false for the period of notice before termination"),
+]
+SYSTEM_PROMPTS["v4"] = edited(SYSTEM_PROMPTS["v3"], V4_PROMPT_EDITS)
 
 
 def tool_specs(version: str) -> list[dict]:
-    """The tools a version offers; v1 and v2 keep exactly their original four, so they can be rerun unchanged."""
+    """The tools a version offers; v1 and v2 keep exactly their original four, so they can be rerun unchanged, and v3
+    keeps its specs with their examples."""
+    if version == "v4":
+        return edited(tool_specs("v3"), V4_SPEC_EDITS)
     if version in CHECK_VERSIONS:
         return TOOL_SPECS + [CHECK_SPEC, FINAL_ANSWER_SPEC, FINAL_FROM_CHECKS_SPEC]
     return TOOL_SPECS + [FINAL_ANSWER_SPEC]

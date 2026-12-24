@@ -39,7 +39,9 @@ def main() -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--version", default=agent.AGENT_VERSION, choices=sorted(agent.SYSTEM_PROMPTS))
     parser.add_argument("--check-batch", type=int, default=checks.DEFAULT_BATCH,
-                        help="contracts per check_contracts model call (v3)")
+                        help="contracts per check_contracts model call (v3, v4)")
+    parser.add_argument("--check-workers", type=int, default=checks.DEFAULT_WORKERS,
+                        help="check_contracts model calls in parallel (v3, v4); --sleep applies per worker")
     parser.add_argument("--limit", type=int, help="only the first N questions not yet done")
     parser.add_argument("--qids", nargs="+", help="only these questions")
     parser.add_argument("--smoke", type=Path, nargs="?", const=SMOKE, help="only the smoke set's questions, as run 0")
@@ -84,7 +86,7 @@ def main() -> None:
 
     client = GeminiClient(args.model, sleep=args.sleep)
     out.parent.mkdir(parents=True, exist_ok=True)
-    checker = Checker(client, batch=args.check_batch, run=args.run,
+    checker = Checker(client, batch=args.check_batch, run=args.run, workers=args.check_workers,
                       cache_path=out.with_name(f"{corpus}_run{args.run}_checks.jsonl")) if uses_checks else None
     total = 0.0
     with db.reader_conn(corpus) as conn, out.open("a", encoding="utf-8") as f:
@@ -98,7 +100,7 @@ def main() -> None:
                 raise SystemExit(1) from None
             record = {"qid": q["qid"], "run": args.run, **record}
             if uses_checks:
-                record["check_batch"] = args.check_batch
+                record.update(check_batch=args.check_batch, check_workers=args.check_workers)
             f.write(json.dumps(record) + "\n")
             f.flush()
             cost = record["usage"]["cost_usd"] or 0.0

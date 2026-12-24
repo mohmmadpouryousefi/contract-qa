@@ -315,6 +315,52 @@ forgotten (v2's A01 diagnosis: the search reached 73 contracts and the model rea
   hand-written queries, and 68% with the question's words (search baseline above). The baseline's A recall is
   0.78. v3 may not beat the baseline on A; that would be a finding, not a bug. Better queries are TODO step 7.
 
+## v3 dev smoke run 0 on A01: stopped, and what it showed (2026-12-24)
+
+- **What happened.** The run stopped after 56 judge calls: `CheckAPIError: ConnectError: [Errno 101] Network is
+  unreachable`. As designed, no question record was written (`dev_run0.jsonl` is empty). The 56 verdicts are in
+  `data/runs/agent__gemini-3.5-flash-lite__v3/dev_run0_checks.jsonl`: 42 yes, 14 no, 0 errors, $0.0288. These files
+  are kept as v3's record and not resumed.
+- **What it showed.** The check's criterion was A01's predicate word for word. That is expected, because the prompt
+  says "in the question's own words". But the criterion example in `check_contracts`' spec was that same
+  predicate, and the model's query ("assign assignment consent notice third party transfer successors
+  affiliates") grew out of the spec's query example ("assign assignment consent transfer"). Other examples in v3
+  also matched question templates:
+  - the C03-style "governed by New York law and with a change of control clause";
+  - 'limitation of liability' (Cap On Liability);
+  - `'{new york}'` and `'New York'` (the C law templates);
+  - the doc_id example, the Accuray distributor agreement, which a dev B question names;
+  - "the distribution agreement between X and Y", which has the same form as the B questions' contract references.
+  A v3 score on these questions would partly measure the examples.
+
+## Agent v4 (2026-12-24, before any run)
+
+- **v3 with the examples replaced** (`agent.V4_PROMPT_EDITS`, `V4_SPEC_EDITS`). Each edit must apply exactly once.
+  - The new examples use topics CUAD doesn't label: arbitration and force majeure.
+  - The doc_id example is invented.
+  - The governing-law examples use England.
+  - The contract-reference rule is stated without an example.
+  v3's prompt and specs are unchanged (`--version v3`).
+- **Test.** No 3 consecutive words of `questions.PREDICATES`, `RENEWAL_SET`, `NOTICE_SET` or the value templates
+  appear in what the v4 model reads: the prompt, the tool specs (raw and as sent to Gemini) and the check prompt.
+  The same test finds v3's overlaps, so it would have caught them.
+  - Reaching 3 words also needed two `values.Duration` descriptions reworded, in the v4 spec only: "Number of
+    units" and "a notice period is always false" each shared 3 words with a template. The scorer doesn't read
+    descriptions, and v3 is unchanged.
+- **Parallel checks.** `Checker.judge` runs its calls in up to `checks.DEFAULT_WORKERS` = 8 threads
+  (`--check-workers`; `--sleep` applies per worker). Verdicts are parsed and cached in the main thread as each call
+  finishes. If a call fails, calls not yet started are cancelled, running ones are awaited and their verdicts
+  cached, and then `CheckAPIError` is raised. A resumed question then pays only for what is missing, as long as
+  the model repeats the criterion and query word for word. Parallelism changes no verdict, so it is not part of the
+  cache key. `check_workers` is recorded.
+- **Expected cost, measured:**
+  - **One check over the dev corpus:** about 100 judge calls at $0.051 per 100. v3's 56 verdicts cost $0.0288.
+  - **A01:** most likely one check plus 3–6 outer turns, so **about 105 calls and $0.06**; with a recheck or a
+    second check, about $0.12. The worst case is 415 calls and $1.78.
+  - **The 10-question smoke set:** 5 cross-contract questions (A01, A08, A14, C03 with two conditions, C08), about
+    7 checks, plus 5 single-contract questions at about $0.005 each. That is **about 750 calls and $0.40**. The
+    worst case is 4,150 calls and $17.75.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

@@ -27,14 +27,16 @@ def main() -> None:
     parser.add_argument("--trace", action="store_true", help="print every tool call")
     parser.add_argument("--version", default=agent.AGENT_VERSION, choices=sorted(agent.SYSTEM_PROMPTS))
     parser.add_argument("--check-batch", type=int, default=checks.DEFAULT_BATCH,
-                        help="contracts per check_contracts model call (v3)")
+                        help="contracts per check_contracts model call (v3, v4)")
+    parser.add_argument("--check-workers", type=int, default=checks.DEFAULT_WORKERS,
+                        help="check_contracts model calls in parallel (v3, v4); --sleep applies per worker")
     parser.add_argument("--sleep", type=float, default=0.0, help="seconds between API calls (rate limits)")
     parser.add_argument("--save", type=Path, help="also write the whole record (every verdict) to this JSON file")
     args = parser.parse_args()
     load_dotenv()
 
     client = GeminiClient(args.model, sleep=args.sleep)
-    checker = Checker(client, batch=args.check_batch) if args.version in agent.CHECK_VERSIONS else None
+    checker = Checker(client, batch=args.check_batch, workers=args.check_workers) if args.version in agent.CHECK_VERSIONS else None
     with db.reader_conn("dev") as conn:
         try:
             record = agent.answer(args.question, client, Tools(conn, checker), version=args.version, qid="ask")
