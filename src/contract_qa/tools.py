@@ -17,14 +17,24 @@ import json
 import re
 
 import psycopg
+from contract_extractor.verify import check_quote, normalize
 from psycopg import sql as pgsql
+
+from contract_qa.cuad import key
 
 ROW_LIMIT = 200
 SEARCH_LIMIT = 30           # results per call; one_per_contract allows up to MAX_CONTRACT_RESULTS
-MAX_CONTRACT_RESULTS = 100
+DEFAULT_SEARCH_RESULTS = 10
+MAX_CONTRACT_RESULTS = 100  # one_per_contract: every contract of a corpus, by default
 SNIPPET_CHARS = 400
+# Excerpts around the matching words (Postgres ts_headline, no markup: verbatim text, checked by the scorer's locate on
+# every dev chunk). Shorter for one_per_contract, so 100 contracts fit in MAX_RESULT_CHARS.
+EXCERPT = {"chars": SNIPPET_CHARS,
+           "opts": 'StartSel="", StopSel="", MaxWords=60, MinWords=30, ShortWord=0, MaxFragments=0'}
+CONTRACT_EXCERPT = {"chars": 250,
+                    "opts": 'StartSel="", StopSel="", MaxWords=35, MinWords=15, ShortWord=0, MaxFragments=0'}
 MAX_CONTEXT = 3
-MAX_RESULT_CHARS = 40_000   # about 10k tokens; one_per_contract over 100 contracts fits
+MAX_RESULT_CHARS = 40_000   # about 10k tokens; one_per_contract over 100 contracts fits (tested)
 QUERY_RE = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
 
 SCHEMA_DOC = """Tables (PostgreSQL, read-only):
@@ -59,6 +69,7 @@ def jsonable(v):
 class Tools:
     def __init__(self, conn: psycopg.Connection):
         self.conn = conn
+        self._texts: dict[str, str] | None = None
 
     # ---------- query_contracts ----------
 
@@ -80,15 +91,21 @@ class Tools:
 
     # ---------- search_clauses ----------
 
-    def search_clauses(self, query: str, doc_ids: list[str] | None = None, limit: int = 10,
+    def search_clauses(self, query: str, doc_ids: list[str] | None = None, limit: int | None = None,
                        one_per_contract: bool = False, match: str = "any") -> dict:
         """Keyword search over the clause chunks, best first.
 
         match="any": chunks with any of the words, ranked by how many and how often (stemmed, stop words dropped).
         match="all": web-search syntax: every word, "quoted phrases", -excluded words.
-        one_per_contract: only each contract's best chunk, so one call can cover the whole corpus."""
+        one_per_contract: only each contract's best chunk, so one call covers the corpus (default: every
+        matching contract, up to MAX_CONTRACT_RESULTS).
+
+        Each result's text is an excerpt around the matching words (verbatim contract text, so it can be quoted) when
+        the chunk is longer than SNIPPET_CHARS; get_clause gives the whole chunk. `matching` counts every matching
+        contract (one_per_contract) or chunk, so the model can tell when there is more than it got."""
         cap = MAX_CONTRACT_RESULTS if one_per_contract else SEARCH_LIMIT
-        limit = max(1, min(int(limit), cap))
+        default = MAX_CONTRACT_RESULTS if one_per_contract else DEFAULT_SEARCH_RESULTS
+        limit = max(1, min(int(limit if limit is not None else default), cap))
         if match == "all":
             tsquery = pgsql.SQL("websearch_to_tsquery('english', %(q)s)")
             q = query
@@ -102,23 +119,36 @@ class Tools:
             return {"error": "match must be 'any' or 'all'"}
         where = pgsql.SQL("tsv @@ query") + (
             pgsql.SQL(" AND doc_id = ANY(%(docs)s)") if doc_ids else pgsql.SQL(""))
-        inner = pgsql.SQL(
+        hits = pgsql.SQL(
             "SELECT chunk_id, doc_id, ord, text, ts_rank(tsv, query, 1) AS score FROM chunks, {tsquery} query "
             "WHERE {where}").format(tsquery=tsquery, where=where)
         if one_per_contract:
-            stmt = pgsql.SQL("SELECT * FROM (SELECT DISTINCT ON (doc_id) * FROM ({inner}) r "
-                                   "ORDER BY doc_id, score DESC, ord) b ORDER BY score DESC, doc_id LIMIT %(limit)s"
-                                   ).format(inner=inner)
-        else:
-            stmt = pgsql.SQL("{inner} ORDER BY score DESC, doc_id, ord LIMIT %(limit)s").format(inner=inner)
+            hits = pgsql.SQL("SELECT DISTINCT ON (doc_id) * FROM ({hits}) h ORDER BY doc_id, score DESC, ord"
+                             ).format(hits=hits)
+        excerpt = CONTRACT_EXCERPT if one_per_contract else EXCERPT
+        stmt = pgsql.SQL(
+            "SELECT chunk_id, doc_id, ord, score, length(text) > %(chars)s, "
+            "CASE WHEN length(text) > %(chars)s THEN ts_headline('english', text, {tsquery}, %(opts)s) ELSE text END, "
+            "matching FROM (SELECT *, count(*) OVER () AS matching FROM ({hits}) m "
+            "ORDER BY score DESC, doc_id, ord LIMIT %(limit)s) b ORDER BY score DESC, doc_id, ord"
+        ).format(tsquery=tsquery, hits=hits)
+        params = {"q": q, "docs": doc_ids, "limit": limit, "chars": excerpt["chars"], "opts": excerpt["opts"]}
         try:
-            rows = self.conn.execute(stmt, {"q": q, "docs": doc_ids, "limit": limit}).fetchall()
+            rows = self.conn.execute(stmt, params).fetchall()
         except psycopg.Error as e:
             return {"error": f"{type(e).__name__}: {str(e).strip()}"}
-        results = [{"chunk_id": cid, "doc_id": doc, "ord": o, "score": round(float(s), 4), "text": snippet(t),
-                    "truncated": len(t) > SNIPPET_CHARS} for cid, doc, o, t, s in rows]
-        return {"results": results,
-                "note": f"texts are cut at {SNIPPET_CHARS} characters; get_clause gives the full text"}
+        results = [{"chunk_id": cid, "doc_id": doc, "ord": o, "score": round(float(sc), 4), "excerpt": cut, "text": t}
+                   for cid, doc, o, sc, cut, t, _ in rows]
+        matching = rows[0][-1] if rows else 0
+        unit = "contracts" if one_per_contract else "chunks"
+        out = {"matching": f"{matching} {unit}", "results": results}
+        if matching > len(results):
+            out["more"] = (f"{matching - len(results)} more {unit} match than returned; raise limit"
+                           + (f" (at most {cap})" if limit < cap else "") + " or narrow the query")
+        if any(r["excerpt"] for r in results):
+            out["note"] = "excerpt = true: the text is the part of the chunk around the matching words; get_clause " \
+                          "gives the whole chunk"
+        return out
 
     # ---------- get_clause ----------
 
@@ -147,6 +177,41 @@ class Tools:
                 "chunks": [{"chunk_id": c, "ord": o, "start_char": s, "end_char": e, "text": t}
                            for c, o, s, e, t in rows]}
 
+    # ---------- quote check (not a model tool: run on the final answer) ----------
+
+    def contract_texts(self) -> dict[str, str]:
+        """doc_id -> the contract's text, normalized as the scorer does (joined chunks normalize to the same text as
+        the raw file: checked on every dev contract). Loaded once per Tools."""
+        if self._texts is None:
+            texts: dict[str, list[str]] = {}
+            for doc_id, text in self.conn.execute("SELECT doc_id, text FROM chunks ORDER BY doc_id, ord"):
+                texts.setdefault(doc_id, []).append(text)
+            self._texts = {d: normalize(" ".join(t)) for d, t in texts.items()}
+        return self._texts
+
+    def verify_quotes(self, citations: list[dict]) -> list[str]:
+        """One problem per citation whose quote isn't in the contract it cites, by the extractor's check_quote
+        (verbatim, or near after normalizing, as the scorer locates it). Uses only the contract texts, no gold. If
+        the quote is verbatim in other contracts, the problem names them (a wrong doc_id)."""
+        texts = self.contract_texts()
+        by_key = {key(d): d for d in texts}
+        problems = []
+        for c in citations:
+            doc_id = by_key.get(key(c["doc_id"]))
+            if doc_id is None:
+                problems.append(f"{c['doc_id']!r} is not a contract of this corpus")
+                continue
+            status, _ = check_quote(c["quote"], texts[doc_id])
+            if status in ("verified", "near"):
+                continue
+            quote = normalize(c["quote"] or "")
+            elsewhere = [d for d, t in texts.items() if d != doc_id and quote and quote in t]
+            problem = f"quote not found in {doc_id!r}: {c['quote'][:120]!r}"
+            if elsewhere:
+                problem += f" (it is in {', '.join(repr(d) for d in elsewhere[:3])})"
+            problems.append(problem)
+        return problems
+
     # ---------- dispatch ----------
 
     def call(self, name: str, args: dict) -> dict:
@@ -161,14 +226,6 @@ class Tools:
             return {"error": f"bad arguments for {name}: {e}"}
         except psycopg.Error as e:
             return {"error": f"{type(e).__name__}: {str(e).strip()}"}
-
-
-def snippet(text: str) -> str:
-    """The start of a chunk, cut at a word boundary; only characters of the contract text (it may be quoted)."""
-    if len(text) <= SNIPPET_CHARS:
-        return text
-    cut = text.rfind(" ", 0, SNIPPET_CHARS + 1)
-    return text[:cut if cut > 0 else SNIPPET_CHARS]
 
 
 def cap(result: dict, max_chars: int = MAX_RESULT_CHARS) -> dict:
@@ -193,15 +250,19 @@ TOOL_SPECS = [
                     "required": ["sql"]}},
     {"name": "search_clauses",
      "description": "Keyword search over the contract texts, split into passages (chunks). Returns the best "
-                    "chunks with chunk_id, doc_id, position (ord) and the start of their text.",
+                    "chunks with chunk_id, doc_id, position (ord) and their text (an excerpt around the matching "
+                    "words if the chunk is long), and how many chunks or contracts match in all.",
      "parameters": {"type": "object", "properties": {
          "query": {"type": "string", "description": "Words to look for, e.g. 'limitation of liability'"},
          "doc_ids": {"type": "array", "items": {"type": "string"},
                      "description": "Search only these contracts (optional)"},
-         "limit": {"type": "integer", "description": f"Number of results (default 10, at most {SEARCH_LIMIT}; "
-                                                     f"with one_per_contract at most {MAX_CONTRACT_RESULTS})"},
+         "limit": {"type": "integer",
+                   "description": f"Number of results (default {DEFAULT_SEARCH_RESULTS}, at most {SEARCH_LIMIT}; "
+                                  f"with one_per_contract: default and maximum {MAX_CONTRACT_RESULTS}, every "
+                                  "contract of the corpus)"},
          "one_per_contract": {"type": "boolean",
-                              "description": "Return only each contract's best chunk, to cover many contracts"},
+                              "description": "Return only each contract's best chunk: covers every matching "
+                                             "contract in one call"},
          "match": {"type": "string", "enum": ["any", "all"],
                    "description": "'any' (default): chunks with any of the words, best first. 'all': every word "
                                   "must occur; supports \"quoted phrases\" and -excluded words"}},

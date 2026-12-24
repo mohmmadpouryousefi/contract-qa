@@ -45,7 +45,7 @@ def main() -> None:
     if corpus == "test" and not args.confirmed:
         parser.error("test questions run at protocol step 4, after the decision criteria are committed")
 
-    out = Path(f"data/runs/agent__{args.model}__{agent.PROMPT_VERSION}/{corpus}_run{args.run}.jsonl")
+    out = Path(f"data/runs/agent__{args.model}__{agent.AGENT_VERSION}/{corpus}_run{args.run}.jsonl")
     done = set()
     if out.exists():
         done = {json.loads(line)["qid"] for line in out.read_text(encoding="utf-8").splitlines() if line.strip()}
@@ -53,8 +53,8 @@ def main() -> None:
     if args.limit is not None:
         todo = todo[:args.limit]
     ceiling = agent.cost_ceiling_usd(args.model)
-    print(f"{out}: {len(done)} done, {len(todo)} to run ({corpus} corpus, {args.model}, prompt "
-          f"{agent.PROMPT_VERSION}); at most {len(todo) * agent.MAX_STEPS} API calls"
+    print(f"{out}: {len(done)} done, {len(todo)} to run ({corpus} corpus, {args.model}, agent "
+          f"{agent.AGENT_VERSION}); at most {len(todo) * agent.MAX_STEPS} API calls"
           + (f", worst case ${len(todo) * ceiling:.2f} (${ceiling:.2f} per question)" if ceiling else ""))
     if not todo or not args.yes:
         if todo:

@@ -12,7 +12,7 @@ from contract_extractor.flags import SIGNALS
 from contract_qa import cuad, db
 from contract_qa import score as S
 from contract_qa.chunks import chunk_text
-from contract_qa.tools import ROW_LIMIT, Tools, snippet
+from contract_qa.tools import MAX_RESULT_CHARS, ROW_LIMIT, Tools
 
 
 def reachable() -> bool:
@@ -122,13 +122,47 @@ def test_sql_with_percent_signs(conn):
     assert r["rows"][0][0] > 50
 
 
-def test_the_scorer_locates_every_chunk_and_snippet(conn):
+def test_the_scorer_locates_every_chunk_and_excerpt(conn):
     """What the tools show the model is contract text: copied as a quote, the scorer verifies it."""
     paths = {c.doc_id: c.txt_path for c in cuad.load_contracts()}
     for doc_id, text in conn.execute("SELECT doc_id, text FROM chunks"):
-        norm = cuad.normalized_text(paths[doc_id])
-        assert S.locate(text, norm)[0] == "verified", (doc_id, text[:80])
-        assert S.locate(snippet(text), norm)[0] == "verified", (doc_id, text[:80])
+        assert S.locate(text, cuad.normalized_text(paths[doc_id]))[0] == "verified", (doc_id, text[:80])
+    tools, excerpts = Tools(conn), 0
+    for query in ["assign consent third party", "limitation of liability", "terminate convenience notice",
+                  "insurance policy", "audit books records", "exclusive", "royalty revenue share"]:
+        for one in (False, True):
+            for r in tools.call("search_clauses", {"query": query, "one_per_contract": one, "limit": 30})["results"]:
+                assert S.locate(r["text"], cuad.normalized_text(paths[r["doc_id"]]))[0] == "verified", r
+                excerpts += r["excerpt"]
+    assert excerpts > 100
+
+
+def test_one_search_covers_the_corpus(conn):
+    r = Tools(conn).call("search_clauses", {"query": "agreement", "one_per_contract": True})  # default: every contract
+    assert r["matching"] == "100 contracts" and len(r["results"]) == 100 and "cut" not in r and "more" not in r
+    assert len(json.dumps(r)) <= MAX_RESULT_CHARS
+    r = Tools(conn).call("search_clauses", {"query": "agreement", "one_per_contract": True, "limit": 5})
+    assert len(r["results"]) == 5 and r["more"].startswith("95 more contracts")
+
+
+def test_quote_check_catches_the_smoke_run_failures(conn):
+    """Dev smoke run 0 (dev-A01): a quote shortened with '...', and a real quote under the wrong doc_id."""
+    tools = Tools(conn)
+    aimmune = "AimmuneTherapeuticsInc_20200205_8-K_EX-10.3_11967170_EX-10.3_Development Agreement"
+    phasebio = "PhasebioPharmaceuticalsInc_20200330_10-K_EX-10.21_12086810_EX-10.21_Development Agreement"
+    quote = ("Neither Party may assign or transfer this Agreement or any rights or obligations hereunder without the "
+             "prior written consent of the other Party")
+    assert tools.verify_quotes([{"doc_id": aimmune, "quote": quote}]) == []
+    assert tools.verify_quotes([{"doc_id": aimmune.lower(), "quote": quote.upper()}]) == []  # format only
+    [wrong] = tools.verify_quotes([{"doc_id": phasebio, "quote": quote}])
+    assert wrong.startswith("quote not found") and f"(it is in {aimmune!r})" in wrong
+    conformis = "ConformisInc_20191101_10-Q_EX-10.6_11861402_EX-10.6_Development Agreement"
+    elided = ("either Party shall be permitted, without any need for the other Party's consent, to assign this "
+              "Agreement (a) in whole or in part to an Affiliate ... provided that the assigning Party provides the "
+              "other Party notice of")
+    [short] = tools.verify_quotes([{"doc_id": conformis, "quote": elided}])
+    assert short.startswith("quote not found") and "(it is in" not in short
+    assert "not a contract" in tools.verify_quotes([{"doc_id": "nope", "quote": quote}])[0]
 
 
 def test_tools(conn):
@@ -141,7 +175,7 @@ def test_tools(conn):
     hit = r["results"][0]
     full = tools.get_clause(chunk_id=hit["chunk_id"], context=1)
     middle = next(c for c in full["chunks"] if c["chunk_id"] == hit["chunk_id"])
-    assert middle["text"].startswith(hit["text"]) and full["doc_id"] == hit["doc_id"]
+    assert hit["text"] in middle["text"] and full["doc_id"] == hit["doc_id"]
     assert tools.get_clause(doc_id=hit["doc_id"], ord=0)["chunks"][0]["ord"] == 0
     assert "error" in tools.get_clause(doc_id=hit["doc_id"], ord=10_000)
     only = tools.search_clauses("governed laws", doc_ids=[hit["doc_id"]])["results"]

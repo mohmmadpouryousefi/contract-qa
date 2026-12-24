@@ -103,7 +103,9 @@ because the model is told to copy text verbatim.
   `SELECT` or `WITH`.
 - **Result size:** each result is capped at 40,000 characters of JSON (about 10k tokens), and the end of its list is
   dropped with a `cut` note. This is needed because the whole history is sent again every turn.
-  `one_per_contract` over the 100 contracts fits.
+  - **Correction (2026-12-24, after dev smoke run 0):** the v1 version of this note said `one_per_contract` over the
+    100 contracts fits. It didn't: with 400-character snippets only 72 of 100 fit. v2 uses shorter excerpts for
+    `one_per_contract`, and 100 contracts now take 26–31k characters (tested).
 
 ## Agent (`agent.py`, `gemini.py`, `scripts/ask.py`, `scripts/run_agent.py`)
 
@@ -146,6 +148,41 @@ because the model is told to copy text verbatim.
   - `run_agent.py --run N` writes `data/runs/agent__{model}__{prompt}/{corpus}_runN.jsonl`. It is resumable, and
     it prints the plan with its worst-case cost and stops unless `--yes` is passed.
   - A test question file is refused without the step-4 flag.
+
+## Dev smoke run 0 and agent v2 (2026-12-24)
+
+**Run 0** (agent v1, 3 dev questions, 16 API calls, $0.034) is committed as the record:
+`data/runs/agent__gemini-3.5-flash-lite__v1/dev_run0.jsonl`. Gemini accepted the final-answer schema; all 3
+answers were valid.
+- **dev-B09** (governing law) and **dev-B17** (renewal term, successive): correct, with correct citations.
+- **dev-A01** (anti-assignment, across contracts): precision 1.0, but recall 0.19 (14 of 73). Two causes:
+  - **Coverage:** its corpus-wide search had no `limit`, so it got the default 10 contracts, and it never asked for
+    more.
+  - **Quotes:** 2 of 14 were not found. One was shortened with "...". The other was a real quote from the Aimmune
+    contract, cited under Phasebio's doc_id.
+
+**Agent v2** fixes these. `agent.AGENT_VERSION` now covers the prompt *and* the tools' behaviour; records carry
+`agent_version`, and the run path includes it. v1's prompt stays in `SYSTEM_PROMPTS` for the record, but v1's tool
+behaviour is not kept.
+- **search_clauses:**
+  - `one_per_contract` defaults to every matching contract, up to 100.
+  - Every result reports `matching` (contracts or chunks in all) and `more` when it returned fewer.
+  - Long chunks are shown as an excerpt around the matching words: Postgres `ts_headline` with no markup, so the
+    text is verbatim. All 8,528 excerpts in a dev check were verified by the scorer's `locate`. Excerpts are about
+    60 words, and 35 for `one_per_contract`.
+  - **Limit:** in `match="any"` mode, common words make `matching` useless ("assign consent third party" matches all
+    100, through "party"). It helps with specific words or `match="all"`.
+- **Quote check before an answer is accepted:** `Tools.verify_quotes` runs the extractor's `check_quote` on each
+  quote, against the cited contract's text.
+  - It uses no gold: the plan's "citations whose quotes don't appear in the source text get flagged".
+  - It accepts what the scorer locates (verbatim or near). The contract text is the joined chunks, normalized,
+    which is identical to the normalized raw file for all 100 dev contracts.
+  - A failure is sent back once, with a hint when the quote is verbatim in another contract (a wrong doc_id). After
+    that the answer is accepted as given, and any remaining problems are recorded in the trace.
+  - Both run-0 failures are caught (tested).
+- **Prompt v2:**
+  - copy each quote exactly from one passage: no "...", no joining, no rewording, the right doc_id;
+  - for "which contracts" questions, look at every matching contract.
 
 ## Cost
 

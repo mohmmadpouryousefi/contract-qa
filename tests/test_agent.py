@@ -10,7 +10,7 @@ from contract_qa.agent import ToolCall, Turn
 from contract_qa.answers import FinalAnswer
 from contract_qa.cuad import Contract, Label
 from contract_qa.gemini import gemini_schema
-from contract_qa.tools import SNIPPET_CHARS, cap, snippet
+from contract_qa.tools import cap
 
 LAW = "This Agreement shall be governed by the laws of the State of New York."
 USAGE = {"input_tokens": 1000, "output_tokens": 100, "thinking_tokens": 50}
@@ -35,8 +35,11 @@ class ScriptedClient:
 
 
 class StubTools:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, quote_problems=()):
+        self.calls, self.quote_problems = [], list(quote_problems)  # one list of problems per final answer checked
+
+    def verify_quotes(self, citations):
+        return self.quote_problems.pop(0) if self.quote_problems else []
 
     def call(self, name, args):
         self.calls.append((name, args))
@@ -55,6 +58,7 @@ def test_tools_then_final_answer_makes_a_scorable_record(tmp_path):
     tools = StubTools()
     record = agent.answer("Which law governs the agreement between A and B?", client, tools)
     assert record["status"] == "ok" and record["final"] == FinalAnswer.model_validate(FINAL).model_dump(mode="json")
+    assert record["agent_version"] == agent.AGENT_VERSION
     assert tools.calls == [("search_clauses", {"query": "governing law"})]
     assert client.started["question"] == "Which law governs the agreement between A and B?"
     assert client.started["tools"] == ["query_contracts", "search_clauses", "get_clause", "final_answer"]
@@ -148,10 +152,20 @@ def test_results_are_capped_with_a_note():
     assert cap({"rows": [[1]]}) == {"rows": [[1]]}
 
 
-def test_snippets_are_contract_text_cut_at_a_word():
-    text = "The Licensee shall indemnify the Licensor. " * 20
-    s = snippet(text)
-    assert len(s) <= SNIPPET_CHARS and text.startswith(s) and not s.endswith(" ") and "…" not in s
+def test_quotes_not_in_their_contract_are_sent_back_once():
+    fixed = {**FINAL, "citations": [{"doc_id": "c1", "quote": LAW}]}
+    client = ScriptedClient([turn(("final_answer", FINAL)), turn(("final_answer", fixed))])
+    problem = "quote not found in 'c1': 'This Agreement shall ...'"
+    record = agent.answer("q", client, StubTools(quote_problems=[[problem]]))
+    assert record["status"] == "ok" and record["steps"] == 2
+    assert "not in the contract they cite" in client.sent[0]["results"][0][1]["error"]
+    assert [t.get("quote_problems") for t in record["trace"]] == [[problem], []]
+
+
+def test_after_one_retry_the_answer_is_accepted_with_its_problems_recorded():
+    client = ScriptedClient([turn(("final_answer", FINAL)), turn(("final_answer", FINAL))])
+    record = agent.answer("q", client, StubTools(quote_problems=[["p1"], ["p2"]]))
+    assert record["status"] == "ok" and record["trace"][-1]["quote_problems"] == ["p2"]
 
 
 def test_gemini_schema_has_no_const_refs_or_oneof():
