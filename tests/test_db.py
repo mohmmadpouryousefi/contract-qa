@@ -1,0 +1,148 @@
+"""Checks against the built dev database; skipped if Postgres isn't running or the database isn't built
+(docker compose up -d; uv run scripts/build_db.py)."""
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import psycopg
+import pytest
+from contract_extractor.flags import SIGNALS
+
+from contract_qa import cuad, db
+from contract_qa import score as S
+from contract_qa.chunks import chunk_text
+from contract_qa.tools import ROW_LIMIT, Tools, snippet
+
+
+def reachable() -> bool:
+    try:
+        db.reader_conn("dev").close()
+        return True
+    except psycopg.Error:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not (cuad.RAW_DIR / "master_clauses.csv").exists() or not reachable(),
+                                reason="dev database not available")
+
+DEV = json.loads(Path("data/processed/split.json").read_text(encoding="utf-8"))["dev"]
+
+
+@pytest.fixture(scope="module")
+def conn():
+    with db.reader_conn("dev") as c:
+        yield c
+
+
+def test_only_the_dev_corpus(conn):
+    assert {r[0] for r in conn.execute("SELECT doc_id FROM contracts")} == set(DEV)
+    assert conn.execute("SELECT count(DISTINCT doc_id) FROM chunks").fetchone()[0] == len(DEV)
+
+
+def test_tables_and_columns_carry_no_labels(conn):
+    """Only the three tables, with exactly these columns: nothing from master_clauses.csv or gold files."""
+    rows = conn.execute("SELECT table_name, column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' ORDER BY table_name, ordinal_position").fetchall()
+    columns: dict[str, list[str]] = {}
+    for table, column in rows:
+        columns.setdefault(table, []).append(column)
+    assert columns == {
+        "contracts": ["doc_id", "parties", "n_chars", "n_chunks"],
+        "fields": ["doc_id", "field", "value", "value_text", "year", "month", "day", "perpetual", "places",
+                   "bool_value", "quote", "flags", "flagged"],
+        "chunks": ["chunk_id", "doc_id", "ord", "start_char", "end_char", "text", "tsv"],
+    }
+
+
+def test_fields_are_the_extractors_run_1(conn):
+    for doc_id, value in conn.execute("SELECT doc_id, value FROM fields WHERE field = 'governing_law'"):
+        extraction = json.loads((cuad.EXTRACTOR_RUN / f"{doc_id}.json").read_text(encoding="utf-8"))["extraction"]
+        assert value == extraction["governing_law"]["value"]
+
+
+def test_flags_match_the_extractors_signals(conn):
+    """Recomputed from run 1 (disagreement from the flag files); equal to the extractor's fixed flags wherever
+    those have a row."""
+    mine = {(d, f): set(fl) for d, f, fl in conn.execute("SELECT doc_id, field, flags FROM fields")}
+    csv = pd.concat(pd.read_csv(p) for p in sorted(cuad.EXTRACTOR_RUN.glob("review_flags_*_fixed.csv")))
+    compared = 0
+    for r in csv.itertuples():
+        if (r.doc_id, r.field) in mine:
+            want = {s for s in SIGNALS if getattr(r, s)} | ({"failed"} if r.failed else set())
+            assert mine[(r.doc_id, r.field)] == want, (r.doc_id, r.field)
+            compared += 1
+    assert compared > 550
+
+
+def test_chunks_are_the_chunker_output_and_round_trip(conn):
+    paths = {c.doc_id: c.txt_path for c in cuad.load_contracts()}
+    stored: dict[str, list] = {}
+    for doc_id, o, s, e, text in conn.execute("SELECT doc_id, ord, start_char, end_char, text FROM chunks "
+                                              "ORDER BY doc_id, ord"):
+        stored.setdefault(doc_id, []).append((o, s, e, text))
+    for doc_id in DEV:
+        raw = cuad.read_text(paths[doc_id])
+        assert stored[doc_id] == [(c.ord, c.start, c.end, c.text) for c in chunk_text(raw)]
+        assert all(" ".join(raw[s:e].split()) == t for _, s, e, t in stored[doc_id])
+
+
+def test_reader_cannot_write_or_reach_the_other_corpus(conn):
+    tools = Tools(conn)
+    for stmt in ["DELETE FROM chunks", "CREATE TEMP TABLE x (a int)", "INSERT INTO contracts VALUES ('x', '', 0, 0)"]:
+        assert "error" in tools.query_contracts(stmt)
+    # a data-modifying WITH passes the SELECT check; the database refuses it: read-only, and without that, no privilege
+    write = "WITH x AS (INSERT INTO contracts VALUES ('x', '', 0, 0) RETURNING 1) SELECT * FROM x"
+    assert "ReadOnlySqlTransaction" in tools.call("query_contracts", {"sql": write})["error"]
+    conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        conn.execute(write)
+    conn.execute("RESET ALL")
+    # only the owner and this corpus's reader may connect; PUBLIC (so the other corpus's reader) has nothing
+    acl = conn.execute("SELECT datacl::text[] FROM pg_database WHERE datname = %s", [db.dbname("dev")]).fetchone()[0]
+    grantees = {entry.split("=")[0] for entry in acl}
+    assert grantees == {db.setting("QA_PG_USER", "qa"), db.reader_role("dev")}, acl
+    assert not any(entry.startswith("=") for entry in acl)  # an empty grantee is PUBLIC
+
+
+def test_session_settings_do_not_outlive_a_tool_call(conn):
+    """One connection serves every question of a run; RESET ALL before each call undoes a model's SET."""
+    tools = Tools(conn)
+    assert "error" in tools.query_contracts("SET search_path = pg_catalog")  # not a SELECT: refused
+    tools.call("query_contracts", {"sql": "SELECT set_config('search_path', 'pg_catalog', false)"})
+    tools.call("query_contracts", {"sql": "SELECT set_config('statement_timeout', '0', false)"})
+    assert tools.call("search_clauses", {"query": "governing law", "limit": 1})["results"]
+    assert tools.call("query_contracts", {"sql": "SHOW statement_timeout"})["error"]  # SHOW isn't a SELECT
+    assert tools.call("query_contracts", {"sql": "SELECT current_setting('statement_timeout'), "
+                                                 "current_setting('transaction_read_only')"})["rows"] == [["5s", "on"]]
+
+
+def test_sql_with_percent_signs(conn):
+    r = Tools(conn).call("query_contracts", {"sql": "SELECT count(*) FROM contracts WHERE doc_id ILIKE '%agreement%'"})
+    assert r["rows"][0][0] > 50
+
+
+def test_the_scorer_locates_every_chunk_and_snippet(conn):
+    """What the tools show the model is contract text: copied as a quote, the scorer verifies it."""
+    paths = {c.doc_id: c.txt_path for c in cuad.load_contracts()}
+    for doc_id, text in conn.execute("SELECT doc_id, text FROM chunks"):
+        norm = cuad.normalized_text(paths[doc_id])
+        assert S.locate(text, norm)[0] == "verified", (doc_id, text[:80])
+        assert S.locate(snippet(text), norm)[0] == "verified", (doc_id, text[:80])
+
+
+def test_tools(conn):
+    tools = Tools(conn)
+    r = tools.query_contracts("SELECT doc_id FROM chunks")
+    assert r["truncated"] and len(r["rows"]) == ROW_LIMIT
+    r = tools.search_clauses("governed by the laws of", one_per_contract=True, limit=100, match="all")
+    docs = [x["doc_id"] for x in r["results"]]
+    assert len(docs) == len(set(docs)) > 50
+    hit = r["results"][0]
+    full = tools.get_clause(chunk_id=hit["chunk_id"], context=1)
+    middle = next(c for c in full["chunks"] if c["chunk_id"] == hit["chunk_id"])
+    assert middle["text"].startswith(hit["text"]) and full["doc_id"] == hit["doc_id"]
+    assert tools.get_clause(doc_id=hit["doc_id"], ord=0)["chunks"][0]["ord"] == 0
+    assert "error" in tools.get_clause(doc_id=hit["doc_id"], ord=10_000)
+    only = tools.search_clauses("governed laws", doc_ids=[hit["doc_id"]])["results"]
+    assert only and {x["doc_id"] for x in only} == {hit["doc_id"]}

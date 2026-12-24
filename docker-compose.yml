@@ -1,0 +1,22 @@
+# Local Postgres with pgvector for the clause table and extracted fields.
+#   docker compose up -d        start (data persists in the qa-pgdata volume)
+#   uv run scripts/build_db.py  build the dev database
+# Bound to localhost only; the passwords are local development defaults (override in .env).
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${QA_PG_USER:-qa}
+      POSTGRES_PASSWORD: ${QA_PG_PASSWORD:-qa}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:${QA_PG_PORT:-5433}:5432"
+    volumes:
+      - qa-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${QA_PG_USER:-qa}"]
+      interval: 2s
+      retries: 15
+
+volumes:
+  qa-pgdata:
