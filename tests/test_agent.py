@@ -41,6 +41,13 @@ class StubTools:
     def verify_quotes(self, citations):
         return self.quote_problems.pop(0) if self.quote_problems else []
 
+    def begin(self, qid):
+        self.qid = qid
+
+    def end(self):
+        zero = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cost_usd": 0.0, "wall_s": 0.0}
+        return {"checks": {}, "usage": zero, "calls": 0.0, "cached_calls": 0.0}
+
     def call(self, name, args):
         self.calls.append((name, args))
         return {"results": [{"chunk_id": 7, "doc_id": "c1", "text": LAW}]}
@@ -61,7 +68,7 @@ def test_tools_then_final_answer_makes_a_scorable_record(tmp_path):
     assert record["agent_version"] == agent.AGENT_VERSION
     assert tools.calls == [("search_clauses", {"query": "governing law"})]
     assert client.started["question"] == "Which law governs the agreement between A and B?"
-    assert client.started["tools"] == ["query_contracts", "search_clauses", "get_clause", "final_answer"]
+    assert client.started["tools"] == [t["name"] for t in agent.tool_specs(agent.AGENT_VERSION)]
     assert record["steps"] == 2 and record["usage"]["input_tokens"] == 2000 and record["usage"]["cost_usd"] > 0
     assert [t["tool"] for t in record["trace"]] == ["search_clauses", "final_answer"]
     json.dumps(record)  # the record is written as one JSON line
@@ -141,7 +148,7 @@ def test_no_call_turn_records_the_finish_reason():
 
 def test_cost_ceiling():
     ceiling = agent.cost_ceiling_usd("gemini-3.5-flash-lite")
-    assert 0.5 < ceiling < 3  # 15 turns of capped results; about $1.4 with the current limits
+    assert 0.5 < ceiling < 3  # 15 turns of capped results plus 4 checks over 100 contracts; about $1.8
     assert agent.cost_ceiling_usd("unpriced-model") is None
 
 

@@ -4,6 +4,8 @@
 - search_clauses: keyword search over the clause table (Postgres full text, ranked). Vector search is added later,
   after an embedding run is approved.
 - get_clause: full text of a chunk, its offsets and position, and optionally its neighbours.
+- check_contracts (agent v3): a model judges every contract's best chunks for a query against one criterion
+  (checks.Checker); answer_from_checks turns check results into a FinalAnswer in code.
 
 Every tool returns a JSON-safe dict; a bad call returns {"error": ...} instead of raising, so the model can fix it.
 Each call starts with RESET ALL, so a SET in the model's SQL can't outlive the call (the role's defaults, read-only
@@ -20,6 +22,7 @@ import psycopg
 from contract_extractor.verify import check_quote, normalize
 from psycopg import sql as pgsql
 
+from contract_qa import checks
 from contract_qa.cuad import key
 
 ROW_LIMIT = 200
@@ -66,10 +69,14 @@ def jsonable(v):
     return v
 
 
+ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cost_usd": 0.0, "wall_s": 0.0}
+
+
 class Tools:
-    def __init__(self, conn: psycopg.Connection):
-        self.conn = conn
+    def __init__(self, conn: psycopg.Connection | None, checker: "checks.Checker | None" = None):
+        self.conn, self.checker = conn, checker
         self._texts: dict[str, str] | None = None
+        self.qstate: dict | None = None
 
     # ---------- query_contracts ----------
 
@@ -212,15 +219,141 @@ class Tools:
             problems.append(problem)
         return problems
 
+    # ---------- check_contracts (agent v3) ----------
+
+    def begin(self, qid) -> None:
+        """Start a question: check ids, verdicts and the checks' usage are kept per question."""
+        self.qstate = {"qid": qid, "checks": {}, "usage": dict(ZERO_USAGE), "calls": 0.0, "cached_calls": 0.0,
+                       "counted": set()}  # verdict cache keys already in this question's usage
+
+    def end(self) -> dict:
+        state, self.qstate = self.qstate, None
+        if state is None:
+            return {"checks": {}, "usage": dict(ZERO_USAGE), "calls": 0.0, "cached_calls": 0.0}
+        state.pop("counted", None)
+        return state
+
+    def corpus_doc_ids(self) -> list[str]:
+        return [d for (d,) in self.conn.execute("SELECT doc_id FROM contracts ORDER BY doc_id")]
+
+    def top_chunks(self, query: str, doc_ids: list[str], k: int = checks.TOP_K) -> dict[str, list[dict]]:
+        """doc_id -> its k best chunks for the query (match any word, ranked as search_clauses), in contract order.
+        Contracts with no matching chunk are absent."""
+        words = re.findall(r"[A-Za-z0-9]+", query)
+        if not words:
+            return {}
+        rows = self.conn.execute(
+            "SELECT doc_id, chunk_id, ord, text FROM (SELECT doc_id, chunk_id, ord, text, row_number() OVER "
+            "(PARTITION BY doc_id ORDER BY ts_rank(tsv, query, 1) DESC, ord) AS rn FROM chunks, "
+            "to_tsquery('english', %(q)s) query WHERE tsv @@ query AND doc_id = ANY(%(docs)s)) r "
+            "WHERE rn <= %(k)s ORDER BY doc_id, ord", {"q": " | ".join(words), "docs": doc_ids, "k": k}).fetchall()
+        out: dict[str, list[dict]] = {}
+        for doc_id, chunk_id, o, text in rows:
+            out.setdefault(doc_id, []).append({"chunk_id": chunk_id, "ord": o, "text": text})
+        return out
+
+    def check_contracts(self, criterion: str, query: str, doc_ids: list[str] | None = None,
+                        recheck_no_match_of: str | None = None) -> dict:
+        """Judge every contract (or the given ones, or the no_match contracts of an earlier check) against the
+        criterion, from its TOP_K best chunks for the query. Returns a check_id and counts; the verdicts are kept
+        for answer_from_checks and the record."""
+        if self.checker is None or self.qstate is None:
+            return {"error": "check_contracts is not available"}
+        state = self.qstate
+        if len(state["checks"]) >= checks.MAX_CHECKS:
+            return {"error": f"at most {checks.MAX_CHECKS} checks per question; answer from the checks you have"}
+        if not criterion.strip() or not re.search(r"[A-Za-z0-9]", query):
+            return {"error": "give a criterion and a query with words"}
+        corpus = self.corpus_doc_ids()
+        unknown = []
+        if recheck_no_match_of is not None:
+            earlier = state["checks"].get(recheck_no_match_of)
+            if earlier is None:
+                return {"error": f"no check {recheck_no_match_of!r}; check ids so far: {sorted(state['checks'])}"}
+            scope = [v["doc_id"] for v in earlier["verdicts"] if v["status"] == "no_match"]
+        elif doc_ids:
+            by_key = {key(d): d for d in corpus}
+            scope = sorted({by_key[key(d)] for d in doc_ids if key(d) in by_key})
+            unknown = [d for d in doc_ids if key(d) not in by_key]
+        else:
+            scope = corpus
+        chunks = self.top_chunks(query, scope)
+        judged = self.checker.judge(state["qid"], criterion, query, chunks)
+        texts = self.contract_texts()
+        verdicts = []
+        for doc_id in scope:
+            if doc_id not in chunks:
+                verdicts.append({"doc_id": doc_id, "status": "no_match"})
+                continue
+            v = judged[doc_id]
+            cache_key = self.checker.key(state["qid"], criterion, query, doc_id)
+            if cache_key not in state["counted"]:  # a check repeated within the question is paid once
+                state["counted"].add(cache_key)
+                for k in ZERO_USAGE:
+                    state["usage"][k] += v["usage"].get(k) or 0
+                state["calls"] += v["calls"]
+                if v["cached"]:
+                    state["cached_calls"] += v["calls"]
+            row = {"doc_id": doc_id, "status": "error" if v["meets"] is None else "yes" if v["meets"] else "no",
+                   "quote": v["quote"], "error": v["error"], "cached": v["cached"],
+                   "chunk_ids": [c["chunk_id"] for c in chunks[doc_id]]}
+            if row["status"] == "yes":
+                row["quote_status"] = check_quote(v["quote"], texts[doc_id])[0]
+                if row["quote_status"] not in ("verified", "near"):
+                    quote = normalize(v["quote"] or "")
+                    row["quote_in"] = [d for d, t in texts.items() if d != doc_id and quote and quote in t][:3]
+            verdicts.append(row)
+        check_id = f"K{len(state['checks']) + 1}"
+        state["checks"][check_id] = {"criterion": criterion, "query": query, "doc_ids": doc_ids,
+                                     "recheck_no_match_of": recheck_no_match_of, "verdicts": verdicts}
+        by = {s: [v["doc_id"] for v in verdicts if v["status"] == s] for s in ("yes", "no", "no_match", "error")}
+        bad_quotes = sum(v.get("quote_status") not in (None, "verified", "near") for v in verdicts)
+        out = {"check_id": check_id, "contracts": len(scope), "judged": len(chunks), "yes": len(by["yes"]),
+               "no": len(by["no"]), "no_match": len(by["no_match"]), "failed": len(by["error"]),
+               "quotes_not_found": bad_quotes, "yes_doc_ids": by["yes"], "no_match_doc_ids": by["no_match"]}
+        if unknown:
+            out["unknown_doc_ids"] = unknown
+        if by["no_match"]:
+            out["note"] = ("no_match contracts have no passage with any query word and were not judged; if the "
+                           "criterion can be worded differently, check them with recheck_no_match_of and other words")
+        return out
+
+    def answer_from_checks(self, kind: str, conditions: list[list[str]]) -> dict:
+        """A FinalAnswer dict built in code: the contracts that meet every condition (a condition is met if any of
+        its checks said yes), cited with each condition's quote; or their number for kind "count". Quotes are kept as
+        the checker gave them (a quote not found in its contract is counted as fabricated by the scorer)."""
+        state = self.qstate or {"checks": {}}
+        if kind not in ("contracts", "count"):
+            return {"error": "kind must be 'contracts' or 'count'"}
+        if not conditions or not all(isinstance(c, list) and c for c in conditions):
+            return {"error": "conditions: a non-empty list of conditions, each a non-empty list of check_ids"}
+        missing = sorted({k for c in conditions for k in c if k not in state["checks"]})
+        if missing:
+            return {"error": f"unknown check ids {missing}; check ids so far: {sorted(state['checks'])}"}
+        met = []
+        for condition in conditions:
+            quotes: dict[str, str | None] = {}
+            for check_id in condition:
+                for v in state["checks"][check_id]["verdicts"]:
+                    if v["status"] == "yes" and quotes.get(v["doc_id"]) is None:
+                        quotes[v["doc_id"]] = v["quote"]
+            met.append(quotes)
+        members = sorted(set(met[0]).intersection(*met[1:]))
+        citations = [{"doc_id": d, "quote": m[d]} for d in members for m in met if m[d]]
+        answer = {"kind": "count", "value": len(members)} if kind == "count" else {"kind": "contracts",
+                                                                                   "doc_ids": members}
+        return {"answer": answer, "citations": citations}
+
     # ---------- dispatch ----------
 
     def call(self, name: str, args: dict) -> dict:
         fn = {"query_contracts": self.query_contracts, "search_clauses": self.search_clauses,
-              "get_clause": self.get_clause}.get(name)
+              "get_clause": self.get_clause, "check_contracts": self.check_contracts}.get(name)
         if fn is None:
             return {"error": f"unknown tool {name!r}"}
         try:
-            self.conn.execute("RESET ALL")
+            if self.conn is not None:
+                self.conn.execute("RESET ALL")
             return cap(fn(**args))
         except (TypeError, ValueError) as e:  # wrong or missing arguments
             return {"error": f"bad arguments for {name}: {e}"}
@@ -276,3 +409,39 @@ TOOL_SPECS = [
          "ord": {"type": "integer"},
          "context": {"type": "integer", "description": f"Neighbouring chunks on each side (0 to {MAX_CONTEXT})"}}}},
 ]
+
+CHECK_SPEC = {
+    "name": "check_contracts",
+    "description": f"For 'which contracts' and 'how many contracts' questions. For every contract (or only doc_ids, or "
+                   f"only the no_match contracts of an earlier check), code takes the {checks.TOP_K} passages that best "
+                   "match the query, and a model decides whether they show that the contract meets the criterion, "
+                   "with a verbatim quote. Returns a check_id, the contracts that meet it (yes_doc_ids), counts, and "
+                   "the contracts with no passage matching the query (no_match: not judged). At most "
+                   f"{checks.MAX_CHECKS} checks per question.",
+    "parameters": {"type": "object", "properties": {
+        "criterion": {"type": "string",
+                      "description": "What a contract must contain, in the question's own words, e.g. 'requires a "
+                                     "party's consent or notice for the contract to be assigned to a third party'"},
+        "query": {"type": "string", "description": "Keywords that passages about it would contain, e.g. 'assign "
+                                                   "assignment consent transfer'"},
+        "doc_ids": {"type": "array", "items": {"type": "string"},
+                    "description": "Check only these contracts (optional; default: every contract)"},
+        "recheck_no_match_of": {"type": "string",
+                                "description": "A check_id: check only that check's no_match contracts, e.g. with "
+                                               "other words (optional)"}},
+        "required": ["criterion", "query"]}}
+
+FINAL_FROM_CHECKS_SPEC = {
+    "name": "final_answer_from_checks",
+    "description": "Finish a 'which contracts' or 'how many contracts' question from your checks, instead of "
+                   "final_answer: code lists the contracts that meet every condition, with the checks' quotes as "
+                   "citations, or counts them. Call it once, at the end.",
+    "parameters": {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["contracts", "count"],
+                 "description": "'contracts' for which contracts, 'count' for how many"},
+        "conditions": {"type": "array", "items": {"type": "array", "items": {"type": "string"}},
+                       "description": "One entry per condition of the question, each a list of check_ids: a "
+                                      "contract meets the condition if any of those checks said yes (e.g. a check "
+                                      "and its recheck). The answer is the contracts that meet every condition. "
+                                      "Example: [[\"K1\", \"K2\"], [\"K3\"]]"}},
+        "required": ["kind", "conditions"]}}

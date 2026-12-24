@@ -15,13 +15,17 @@ from typing import Protocol
 from contract_extractor.pricing import cost_usd
 from pydantic import ValidationError
 
+from contract_qa import checks
 from contract_qa.answers import FinalAnswer
-from contract_qa.tools import TOOL_SPECS, Tools
+from contract_qa.checks import CheckAPIError
+from contract_qa.tools import CHECK_SPEC, FINAL_FROM_CHECKS_SPEC, TOOL_SPECS, Tools
 
 # The agent's version covers the prompt and the tools' behaviour; records and run paths carry it. v1: first build
 # (dev smoke run 0). v2: corpus-wide search by default for one_per_contract, excerpts around the matching words with
 # match counts, quotes checked against the cited contract before an answer is accepted, prompt on exact quotes.
-AGENT_VERSION = "v2"
+# v3: check_contracts (code goes through every contract, a model judges each one's best chunks) and
+# final_answer_from_checks (code builds the answer from the checks: intersection, counting, citations).
+AGENT_VERSION = "v3"
 MAX_STEPS = 15            # model turns per question
 MAX_INVALID_FINALS = 2    # invalid final answers tolerated (each is sent back with the error)
 MAX_QUOTE_RETRIES = 1     # final answers sent back because a quote isn't in its contract; then accepted as given
@@ -71,12 +75,40 @@ SYSTEM_PROMPTS["v2"] = SYSTEM_PROMPTS["v1"].replace(
   contract: don't shorten it with "...", don't join text from different places, don't reword it, and give the
   doc_id of the contract the passage came from.""")
 assert SYSTEM_PROMPTS["v2"].count("excerpt around") == 1 and SYSTEM_PROMPTS["v2"].count('"..."') == 1
+SYSTEM_PROMPTS["v3"] = SYSTEM_PROMPTS["v2"].replace(
+    """- get_clause: the full text of a passage, with neighbouring passages if the clause continues.
+""",
+    """- get_clause: the full text of a passage, with neighbouring passages if the clause continues.
+- check_contracts: for "which contracts" and "how many contracts" questions. Give the criterion in the question's
+  own words and a keyword query. Code goes through every contract: a model reads each contract's passages that best
+  match the query and decides whether the contract meets the criterion, with a quote. You get a check_id and the
+  contracts that meet it. Contracts with no passage matching the query (no_match) were not judged: if the clause
+  could be worded differently, check them again with recheck_no_match_of and other words. Use one check per
+  condition of the question; for example "governed by New York law and with a change of control clause" is two
+  checks.
+- final_answer_from_checks: the answer to a "which contracts" or "how many contracts" question, built by code from
+  your checks: give the conditions as lists of check_ids (a check and its recheck together are one condition). It
+  lists the contracts that meet every condition with the checks' quotes as citations, or counts them.
+""").replace(
+    "Finish by calling final_answer exactly once, with:",
+    """For "which contracts" and "how many contracts" questions, finish with final_answer_from_checks. Otherwise finish
+by calling final_answer exactly once, with:""")
+assert SYSTEM_PROMPTS["v3"].count("- check_contracts:") == 1 and "finish with final_answer_from_checks" in \
+    SYSTEM_PROMPTS["v3"]
 
 FINAL_ANSWER_SPEC = {
     "name": "final_answer",
     "description": "Give the final structured answer with its citations. Call it once, at the end.",
     "parameters": FinalAnswer.model_json_schema(),
 }
+CHECK_VERSIONS = {"v3"}  # versions with check_contracts
+
+
+def tool_specs(version: str) -> list[dict]:
+    """The tools a version offers; v1 and v2 keep exactly their original four, so they can be rerun unchanged."""
+    if version in CHECK_VERSIONS:
+        return TOOL_SPECS + [CHECK_SPEC, FINAL_ANSWER_SPEC, FINAL_FROM_CHECKS_SPEC]
+    return TOOL_SPECS + [FINAL_ANSWER_SPEC]
 
 
 @dataclass
@@ -107,25 +139,44 @@ class ModelClient(Protocol):
 CEILING_OUTPUT_PER_TURN = 2000  # assumed output + thinking tokens per turn, for the cost ceiling only
 
 
-def cost_ceiling_usd(model: str, max_steps: int = MAX_STEPS, version: str = AGENT_VERSION) -> float | None:
+def max_check_calls(n_contracts: int, version: str = AGENT_VERSION, batch: int = checks.DEFAULT_BATCH) -> int:
+    """Most model calls check_contracts can make for one question: MAX_CHECKS checks over every contract."""
+    if version not in CHECK_VERSIONS:
+        return 0
+    return checks.MAX_CHECKS * -(-n_contracts // batch)
+
+
+def cost_ceiling_usd(model: str, max_steps: int = MAX_STEPS, version: str = AGENT_VERSION,
+                     n_contracts: int = 100) -> float | None:
     """Worst-case cost of one question: max_steps turns, each adding MAX_CALLS_PER_TURN results of the maximum
-    size, the whole history sent every turn (about 4 characters per token; output per turn as assumed above)."""
+    size, the whole history sent every turn (about 4 characters per token; output per turn as assumed above). With
+    check_contracts, plus MAX_CHECKS checks over n_contracts contracts, each showing TOP_K chunks of the maximum
+    size (the batch size changes the number of calls, not the tokens)."""
     import json
 
+    from contract_qa.chunks import MAX_CHARS
     from contract_qa.gemini import gemini_schema
     from contract_qa.tools import MAX_RESULT_CHARS
 
-    specs = [{**t, "parameters": gemini_schema(t["parameters"])} for t in TOOL_SPECS + [FINAL_ANSWER_SPEC]]
+    specs = [{**t, "parameters": gemini_schema(t["parameters"])} for t in tool_specs(version)]
     base = (len(SYSTEM_PROMPTS[version]) + len(json.dumps(specs)) + 200) // 4
     per_turn = MAX_CALLS_PER_TURN * MAX_RESULT_CHARS // 4 + CEILING_OUTPUT_PER_TURN
     input_tokens = sum(base + k * per_turn for k in range(max_steps))
-    return cost_usd({"model": model, "input_tokens": input_tokens,
-                     "output_tokens": max_steps * CEILING_OUTPUT_PER_TURN, "thinking_tokens": 0})
+    output_tokens = max_steps * CEILING_OUTPUT_PER_TURN
+    if version in CHECK_VERSIONS:
+        per_contract = (len(checks.SYSTEM) + checks.TOP_K * (MAX_CHARS + 30) + 300) // 4
+        input_tokens += checks.MAX_CHECKS * n_contracts * per_contract
+        output_tokens += checks.MAX_CHECKS * n_contracts * checks.OUTPUT_TOKENS_EST
+    return cost_usd({"model": model, "input_tokens": input_tokens, "output_tokens": output_tokens,
+                     "thinking_tokens": 0})
 
 
 def answer(question: str, client: ModelClient, tools: Tools, version: str = AGENT_VERSION,
-           max_steps: int = MAX_STEPS) -> dict:
-    """Run the agent on one question. Returns {status, final, problem, usage, steps, trace, model, agent_version}.
+           max_steps: int = MAX_STEPS, qid: str | None = None) -> dict:
+    """Run the agent on one question. Returns {status, final, problem, usage, steps, api_calls, trace, model,
+    agent_version}, and for versions with check_contracts also checks (every verdict, with the chunks shown).
+    usage and api_calls include the calls inside check_contracts. qid only keys the check cache; it never reaches
+    the model.
     status is "ok" with a validated final answer, otherwise "error" (the scorer counts it as a wrong answer): the
     model gave invalid answers, or no answer within max_steps.
 
@@ -136,19 +187,43 @@ def answer(question: str, client: ModelClient, tools: Tools, version: str = AGEN
     trace: list[dict] = []
     invalid = quote_retries = 0
     out = {"status": "error", "final": None, "problem": None, "model": client.model, "agent_version": version}
+    uses_checks = version in CHECK_VERSIONS
+    if uses_checks:
+        tools.begin(qid)
 
     def finish(steps: int) -> dict:
-        meta = {"model": client.model, **usage}
-        out.update(steps=steps, trace=trace,
-                   usage={**usage, "cost_usd": cost_usd(meta), "wall_s": round(time.perf_counter() - t0, 2)})
+        cost = cost_usd({"model": client.model, **usage})
+        out.update(steps=steps, api_calls=steps, trace=trace)
+        if uses_checks:
+            state = tools.end()
+            inner = state["usage"]
+            usage.update({k: usage[k] + inner[k] for k in ("input_tokens", "output_tokens", "thinking_tokens")})
+            cost = None if cost is None else cost + inner["cost_usd"]
+            out.update(api_calls=round(steps + state["calls"], 2), check_calls=round(state["calls"], 2),
+                       check_calls_cached=round(state["cached_calls"], 2), checks=state["checks"])
+        out["usage"] = {**usage, "cost_usd": cost, "wall_s": round(time.perf_counter() - t0, 2)}
         return out
 
-    conv, turn = client.start(SYSTEM_PROMPTS[version], question, TOOL_SPECS + [FINAL_ANSWER_SPEC])
+    conv, turn = client.start(SYSTEM_PROMPTS[version], question, tool_specs(version))
     for step in range(1, max_steps + 1):
         for k in usage:
             usage[k] += turn.usage.get(k) or 0
         results, note = [], None
         for i, call in enumerate(turn.calls):
+            if call.name == "final_answer_from_checks" and uses_checks:
+                try:
+                    built = tools.answer_from_checks(**call.args)
+                except TypeError as e:
+                    built = {"error": f"bad arguments: {e}"}
+                if "error" in built:
+                    invalid += 1
+                    trace.append({"step": step, "tool": call.name, "args": call.args, "error": built["error"]})
+                    results.append((call, {"error": f"{built['error']}; fix it and call again"}))
+                    continue
+                final = FinalAnswer.model_validate(built)  # built in code: no quote retry, the model can't fix it
+                trace.append({"step": step, "tool": call.name, "args": call.args})
+                out.update(status="ok", final=final.model_dump(mode="json"))
+                return finish(step)
             if call.name == "final_answer":
                 try:
                     final = FinalAnswer.model_validate(call.args)
@@ -174,6 +249,8 @@ def answer(question: str, client: ModelClient, tools: Tools, version: str = AGEN
             else:
                 try:
                     result = tools.call(call.name, call.args)
+                except CheckAPIError:
+                    raise  # the API failing inside check_contracts: stop the run (resumable), like a turn failing
                 except Exception as e:  # noqa: BLE001  a tool bug is reported to the model, never fatal
                     result = {"error": f"tool failed: {type(e).__name__}: {e}"}
             trace.append({"step": step, "tool": call.name, "args": call.args, "error": result.get("error"),

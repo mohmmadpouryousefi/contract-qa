@@ -48,7 +48,7 @@ def main() -> None:
         done = {r["qid"] for r in records}
         qs = questions if args.all else [q for q in questions if q["qid"] in done]
         rows = S.score_run(qs, records, contracts)
-        steps = {(r["qid"], r.get("run", 1)): r.get("steps") for r in records}
+        steps = {(r["qid"], r.get("run", 1)): r.get("api_calls", r.get("steps")) for r in records}  # all API calls
         rows["calls"] = [steps.get((q, r)) for q, r in zip(rows.qid, rows.run)]
         name = f"{path.parent.name.removeprefix('agent__')}/{path.stem}"
         names.append(name)

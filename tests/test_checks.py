@@ -1,0 +1,243 @@
+"""check_contracts and final_answer_from_checks (agent v3) with scripted models: no API calls, no database."""
+
+import json
+import re
+from types import SimpleNamespace
+
+import pytest
+from contract_extractor.verify import normalize
+
+from contract_qa import agent, checks
+from contract_qa.agent import ToolCall, Turn
+from contract_qa.answers import FinalAnswer
+from contract_qa.checks import CheckAPIError, Checker
+from contract_qa.tools import Tools
+
+CONSENT = "Neither party may assign this Agreement without the prior written consent of the other party."
+CONTROL = "A change of control of a party shall require the other party's consent."
+CHUNKS = {  # doc_id -> its chunks; chunk_id = 10 * contract number + ord
+    "a": ["1. Term. The term is five years.", f"2. Assignment. {CONSENT}", f"3. Control. {CONTROL}"],
+    "b": [f"1. Assignment. {CONSENT}"],
+    "c": ["1. Payment. Fees are due monthly.", "2. Notices. Notices go by mail."],
+    "d": ["1. Scope. The supplier makes widgets only."],
+}
+TEXTS = {d: " ".join(c) for d, c in CHUNKS.items()}
+USAGE = SimpleNamespace(prompt_token_count=1000, candidates_token_count=100, thoughts_token_count=None)
+
+
+class Judge:
+    """A scripted check model: a contract meets the criterion if a passage contains the criterion's last word; the
+    quote is that passage, or a forced quote for some labels."""
+    model = "gemini-3.5-flash-lite"
+
+    def __init__(self, forced_quotes=None, drop=(), text=None, fail=False):
+        self.calls, self.forced, self.drop, self.text, self.fail = [], forced_quotes or {}, set(drop), text, fail
+
+    def generate(self, contents, config):
+        if self.fail:
+            raise RuntimeError("429 quota")
+        prompt = contents[0]
+        self.calls.append(prompt)
+        word = re.search(r"Criterion: .*?(\w+)\s*$", prompt.splitlines()[0]).group(1).lower()
+        verdicts = []
+        for label, body in re.findall(r'<contract label="(C\d+)">(.*?)</contract>', prompt, re.DOTALL):
+            if label in self.drop:
+                continue
+            passage = next((x.strip() for x in re.findall(r"<passage>(.*?)</passage>", body, re.DOTALL)
+                            if word in x.lower()), None)
+            quote = self.forced.get(label, passage)
+            verdicts.append({"contract": label, "meets": passage is not None, "quote": quote if passage else None})
+        return SimpleNamespace(text=self.text if self.text is not None else json.dumps({"verdicts": verdicts}),
+                               usage_metadata=USAGE)
+
+
+class LocalTools(Tools):
+    """Tools over CHUNKS instead of a database: a chunk matches if it has a query word."""
+
+    def __init__(self, checker):
+        super().__init__(None, checker)
+
+    def corpus_doc_ids(self):
+        return sorted(TEXTS)
+
+    def contract_texts(self):
+        return {d: normalize(t) for d, t in TEXTS.items()}  # normalized, as Tools.contract_texts
+
+    def top_chunks(self, query, doc_ids, k=checks.TOP_K):
+        words = [w.lower() for w in re.findall(r"\w+", query)]
+        out = {}
+        for d in doc_ids:
+            chunks = [{"chunk_id": 10 * (ord(d) - 96) + i, "ord": i, "text": x}
+                      for i, x in enumerate(CHUNKS[d]) if any(w in x.lower() for w in words)]
+            if chunks:
+                out[d] = chunks[:k]
+        return out
+
+
+def tools_with(judge, **kw):
+    t = LocalTools(Checker(judge, **kw))
+    t.begin("dev-A01")
+    return t
+
+
+def test_every_contract_is_judged_and_no_match_is_reported_separately():
+    judge = Judge()
+    t = tools_with(judge)
+    out = t.check_contracts("requires consent", "assign consent fees")
+    assert out["check_id"] == "K1" and out["contracts"] == 4 and out["judged"] == 3
+    assert out["yes_doc_ids"] == ["a", "b"] and out["no"] == 1 and out["no_match_doc_ids"] == ["d"]
+    assert len(judge.calls) == 3  # one per judged contract; d is not sent
+    verdicts = {v["doc_id"]: v for v in t.qstate["checks"]["K1"]["verdicts"]}
+    assert verdicts["d"] == {"doc_id": "d", "status": "no_match"}
+    assert verdicts["a"]["quote_status"] == "verified" and verdicts["a"]["chunk_ids"] == [11, 12]
+    assert t.qstate["calls"] == 3 and t.qstate["usage"]["input_tokens"] == 3000
+
+
+def test_a_failed_quote_is_marked_and_kept():
+    t2 = tools_with(Judge(forced_quotes={"C1": "Assignment needs nothing at all, says the made-up quote."}))
+    out = t2.check_contracts("requires consent", "consent")
+    assert out["yes"] == 2 and out["quotes_not_found"] == 2
+    final = t2.answer_from_checks("contracts", [["K1"]])
+    assert final["citations"][0]["quote"].startswith("Assignment needs nothing")  # kept: the scorer counts it
+    t3 = tools_with(Judge(forced_quotes={"C1": "The supplier makes widgets only."}))  # verbatim, but in d
+    t3.check_contracts("requires consent", "consent", doc_ids=["b"])
+    v = t3.qstate["checks"]["K1"]["verdicts"][0]
+    assert v["quote_status"] == "not_found" and v["quote_in"] == ["d"]
+
+
+def test_intersection_union_and_count_are_done_in_code():
+    t = tools_with(Judge())
+    t.check_contracts("requires consent", "consent", doc_ids=["b", "c"])       # K1: b
+    t.check_contracts("requires consent", "assign", doc_ids=["a"])           # K2: a
+    t.check_contracts("subject to change of control", "control")             # K3: a
+    final = t.answer_from_checks("contracts", [["K1", "K2"], ["K3"]])
+    FinalAnswer.model_validate(final)
+    assert final["answer"] == {"kind": "contracts", "doc_ids": ["a"]}
+    assert final["citations"] == [{"doc_id": "a", "quote": CHUNKS["a"][1]}, {"doc_id": "a", "quote": CHUNKS["a"][2]}]
+    assert t.answer_from_checks("count", [["K1", "K2"]])["answer"] == {"kind": "count", "value": 2}
+    assert "unknown check ids" in t.answer_from_checks("contracts", [["K9"]])["error"]
+    assert "error" in t.answer_from_checks("contracts", [])
+
+
+def test_recheck_no_match_and_the_check_limit():
+    t = tools_with(Judge())
+    t.check_contracts("requires consent", "consent")
+    out = t.check_contracts("makes widgets", "widgets", recheck_no_match_of="K1")  # K1's no_match: c, d
+    assert out["contracts"] == 2 and out["judged"] == 1 and out["yes_doc_ids"] == ["d"]
+    assert out["no_match_doc_ids"] == ["c"]
+    t.check_contracts("x", "fees")
+    t.check_contracts("x", "fees")
+    assert "at most" in t.check_contracts("x", "fees")["error"]
+    assert "no check" in tools_with(Judge()).check_contracts("x", "fees", recheck_no_match_of="K7")["error"]
+
+
+def test_a_resumed_question_does_not_pay_twice_but_runs_do(tmp_path):
+    cache = tmp_path / "dev_run1_checks.jsonl"
+    first = Judge()
+    t = tools_with(first, cache_path=cache, run=1)
+    t.check_contracts("requires consent", "consent")
+    cost = t.end()["usage"]["cost_usd"]
+    again = Judge()
+    t = tools_with(again, cache_path=cache, run=1)
+    t.check_contracts("requires consent", "consent")
+    state = t.end()
+    assert again.calls == [] and state["usage"]["cost_usd"] == cost and state["cached_calls"] == 2
+    assert all(v.get("cached") for v in state["checks"]["K1"]["verdicts"] if v["status"] != "no_match")
+    run2 = Judge()
+    tools_with(run2, cache_path=cache, run=2).check_contracts("requires consent", "consent")
+    assert len(run2.calls) == 2  # another run is judged again: runs stay independent
+
+
+def test_batches_map_labels_back_and_a_missing_verdict_is_an_error():
+    judge = Judge(drop={"C2"})
+    t = tools_with(judge, batch=2)
+    out = t.check_contracts("requires consent", "consent")  # a, b in one call
+    assert len(judge.calls) == 1 and out["yes_doc_ids"] == ["a"] and out["failed"] == 1
+    v = {v["doc_id"]: v for v in t.qstate["checks"]["K1"]["verdicts"]}
+    assert v["b"]["status"] == "error" and v["b"]["error"] == "no verdict for this contract"
+    assert t.qstate["calls"] == 1
+
+
+def test_an_invalid_response_is_recorded_not_raised():
+    t = tools_with(Judge(text="not json"))
+    out = t.check_contracts("requires consent", "consent")
+    assert out["failed"] == 2 and out["yes"] == 0
+    assert t.qstate["checks"]["K1"]["verdicts"][0]["error"].startswith("invalid response")
+
+
+# ---------- in the agent loop ----------
+
+class ScriptedAgent:
+    model = "gemini-3.5-flash-lite"
+
+    def __init__(self, turns):
+        self.turns, self.sent, self.started = list(turns), [], None
+
+    def start(self, system, question, tools):
+        self.started = {"system": system, "tools": [t["name"] for t in tools]}
+        return self, self.turns.pop(0)
+
+    def send(self, results, note=None):
+        self.sent.append(results)
+        return self.turns.pop(0)
+
+
+def turn(*calls):
+    return Turn([ToolCall(n, a, id=str(i)) for i, (n, a) in enumerate(calls)],
+                usage={"input_tokens": 500, "output_tokens": 50, "thinking_tokens": 0})
+
+
+def test_v3_answers_from_checks_and_records_every_verdict():
+    client = ScriptedAgent([
+        turn(("check_contracts", {"criterion": "requires consent", "query": "consent"})),
+        turn(("final_answer_from_checks", {"kind": "contracts", "conditions": [["K5"]]})),  # a wrong id: sent back
+        turn(("final_answer_from_checks", {"kind": "contracts", "conditions": [["K1"]]})),
+    ])
+    t = LocalTools(Checker(Judge()))
+    record = agent.answer("Which contracts require consent to assign?", client, t, version="v3", qid="dev-A01")
+    assert record["status"] == "ok" and record["final"]["answer"]["doc_ids"] == ["a", "b"]
+    assert "unknown check ids" in client.sent[1][0][1]["error"]
+    assert record["steps"] == 3 and record["check_calls"] == 2 and record["api_calls"] == 5
+    assert record["usage"]["input_tokens"] == 3 * 500 + 2 * 1000
+    assert record["usage"]["cost_usd"] == pytest.approx((3500 * 0.30 + 350 * 2.50) / 1e6)
+    assert len(record["checks"]["K1"]["verdicts"]) == 4
+    assert client.started["tools"][-3:] == ["check_contracts", "final_answer", "final_answer_from_checks"]
+    json.dumps(record)
+
+
+def test_an_api_failure_inside_a_check_stops_the_run():
+    client = ScriptedAgent([turn(("check_contracts", {"criterion": "requires consent", "query": "consent"}))])
+    with pytest.raises(CheckAPIError):
+        agent.answer("q", client, LocalTools(Checker(Judge(fail=True))), version="v3", qid="dev-A01")
+
+
+def test_v2_keeps_its_four_tools_and_prompt():
+    assert [t["name"] for t in agent.tool_specs("v2")] == ["query_contracts", "search_clauses", "get_clause",
+                                                           "final_answer"]
+    assert "check_contracts" not in agent.SYSTEM_PROMPTS["v2"]
+    assert agent.max_check_calls(100, "v2") == 0 and agent.max_check_calls(100, "v3", batch=5) == 80
+    assert agent.cost_ceiling_usd("gemini-3.5-flash-lite", version="v3") > \
+        agent.cost_ceiling_usd("gemini-3.5-flash-lite", version="v2")
+
+
+def test_each_call_limits_labels_and_a_lone_verdict_counts():
+    class Recording(Judge):
+        def generate(self, contents, config):
+            self.configs = [*getattr(self, "configs", []), config]
+            return super().generate(contents, config)
+    judge = Recording()
+    tools_with(judge, batch=2).check_contracts("requires consent", "consent")
+    enum = judge.configs[0].response_json_schema["properties"]["verdicts"]["items"]["properties"]["contract"]["enum"]
+    assert enum == ["C1", "C2"] and "enum" not in checks.SCHEMA["properties"]["verdicts"]["items"]["properties"][
+        "contract"]
+    odd = Judge(text=json.dumps({"verdicts": [{"contract": "Contract 1", "meets": True, "quote": CONSENT}]}))
+    out = tools_with(odd).check_contracts("requires consent", "consent", doc_ids=["b"])
+    assert out["yes_doc_ids"] == ["b"]
+
+
+def test_a_repeated_check_in_one_question_is_paid_once():
+    t = tools_with(Judge())
+    t.check_contracts("requires consent", "consent")
+    t.check_contracts("requires consent", "consent")  # same criterion and query: cached, not counted again
+    state = t.end()
+    assert state["calls"] == 2 and state["usage"]["input_tokens"] == 2000 and "counted" not in state

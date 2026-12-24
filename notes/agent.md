@@ -253,6 +253,68 @@ Same 3 dev questions as the v1 run, one run each. Records: `data/runs/agent__gem
   per-type summary (never pooled), calls and cost, and a per-question table side by side. By default a file is
   scored on the questions it has records for; `--all` scores every question, and missing ones count as errors.
 
+## Agent v3: check_contracts (TODO step 5, 2026-12-24, before any run)
+
+**The idea:** the model chooses the criterion and the search words; code goes through every contract, so none is
+forgotten (v2's A01 diagnosis: the search reached 73 contracts and the model read only 2 of them).
+
+- **`check_contracts(criterion, query, doc_ids?, recheck_no_match_of?)`** (`tools.py`, model in `checks.py`):
+  - **Retrieval.** One SQL query takes every contract's `TOP_K` = 5 best chunks for the query, with match any
+    and the same ranking as `search_clauses`. Full chunk text is shown, not excerpts.
+  - **No match.** A contract with no matching chunk is not sent to the model. It is reported as `no_match`, never
+    as a plain "no". `recheck_no_match_of=K1` checks only K1's no_match contracts, for example with other words.
+  - **Judging.** The judge is one structured-output call per contract (`DEFAULT_BATCH` = 1). It returns meets
+    yes/no and a verbatim quote. The contract text is wrapped in `<contract>`/`<passage>` tags, and the prompt says
+    it is data, not instructions. Contracts get labels (C1, C2, ...), mapped back in code. Each call's schema allows
+    only that call's labels, and a lone verdict for a one-contract call is taken whatever its label. A missing or
+    invalid verdict is an `error` verdict, not a "no".
+  - **Quotes** are checked against the contract with `check_quote`. A failed quote is marked (`quote_status`, and
+    `quote_in` names the contracts where the quote does appear) and kept as given. The scorer counts it as
+    fabricated, as for the baseline.
+  - **What the model sees:** a `check_id`, counts (yes, no, no_match, failed, quotes not found) and the yes and
+    no_match doc_ids. It gets no quotes, so the history doesn't grow by 100 verdicts.
+  - **Limits.** At most `MAX_CHECKS` = 4 checks per question (2 conditions, each with one recheck).
+- **`final_answer_from_checks(kind, conditions)`:**
+  - `conditions` is a list of conditions, each a list of check_ids. A condition is met if any of its checks said
+    yes; the answer is the contracts that meet every condition.
+  - Intersection, counting and citations (one quote per condition) are done in code. The result validates as
+    `FinalAnswer`, so the scorer is unchanged.
+  - There is no quote retry here, because the model can't fix quotes it didn't write. The model's own
+    `final_answer` keeps v2's retry.
+- **v1 and v2 are unchanged.** `agent.tool_specs(version)` gives v1 and v2 exactly their four tools and their
+  prompt, and `run_agent.py --version v2` reruns v2. A test checks this.
+- **Records:**
+  - `checks` holds every verdict: status, quote, quote status, whether it was cached, and the chunk_ids shown. Step
+    6 needs the chunk_ids to tell "the clause never reached the model" from "it did and the verdict was wrong".
+  - `usage` and `api_calls` include the calls inside the checks. `score_run` now reads `api_calls`.
+  - `check_batch` is recorded. A batch other than 1 also goes in the directory name, e.g. `v3-b5`.
+- **An API failure inside a check** (`CheckAPIError`) stops the run like a failed turn. It is not reported to the
+  model as a tool error, so the question isn't recorded as wrong.
+- **Cache.** Verdicts are cached per run in `{corpus}_run{n}_checks.jsonl`. The key is run, qid, check prompt version,
+  model, batch, criterion, query and doc_id, so:
+  - runs stay independent;
+  - one question's cost never depends on another;
+  - a cached verdict keeps its usage, so the cost is the same;
+  - a check repeated within one question is paid once.
+  - **A resumed question saves only what it repeats word for word.** It restarts from its first turn, and the outer
+    model usually words the criterion or query differently, so most resumes pay again.
+- **Cost:**
+  - **One check over the dev corpus** is 94–110k input tokens (measured prompt sizes for two A01 queries), about
+    $0.03 input plus about $0.02 output, so **about $0.05 per check**.
+  - **Calls:** 100 calls with batch 1, or 20 with batch 5.
+  - **Worst case per question** (`cost_ceiling_usd`): $1.78, mostly the outer turns. At most 415 API calls with
+    batch 1, or 95 with batch 5.
+- **Expect no_match near 0.** With match any, common words such as "party" or "agreement" match every contract
+  (the DB test shows "assign consent third party" matches all 100). So `recheck_no_match_of` will rarely apply.
+  A contract whose clause isn't in its top 5 shows up as "no", and the model can't tell it apart. no_match 0 does
+  not mean full coverage. Step 6 separates search misses from reading misses with the chunk_ids in the record.
+  A "recheck the no's" option belongs to step 7.
+- **Versioning.** Any change to `checks.SYSTEM`, the check schema or the retrieval after a run has been seen bumps
+  `CHECK_VERSION` and `AGENT_VERSION`.
+- **Expectation, written before the run:** top-5 search reaches the clause for 86% of category–contract pairs with
+  hand-written queries, and 68% with the question's words (search baseline above). The baseline's A recall is
+  0.78. v3 may not beat the baseline on A; that would be a finding, not a bug. Better queries are TODO step 7.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

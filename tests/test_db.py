@@ -145,6 +145,25 @@ def test_one_search_covers_the_corpus(conn):
     assert len(r["results"]) == 5 and r["more"].startswith("95 more contracts")
 
 
+def test_top_chunks_per_contract(conn):
+    """check_contracts' retrieval: at most TOP_K full chunks per contract, in contract order, all matching the query,
+    the best one being search_clauses' best for that contract; contracts without a match are absent."""
+    from contract_qa.checks import TOP_K
+    tools = Tools(conn)
+    corpus = tools.corpus_doc_ids()
+    assert len(corpus) == 100
+    top = tools.top_chunks("assign consent third party", corpus)
+    assert len(top) == 100 and all(1 <= len(c) <= TOP_K for c in top.values())  # "party" is in every contract
+    assert 10 < len(tools.top_chunks("insurance", corpus)) < 100
+    for doc_id, chunks in list(top.items())[:20]:
+        assert [c["ord"] for c in chunks] == sorted(c["ord"] for c in chunks)
+        best = tools.search_clauses("assign consent third party", doc_ids=[doc_id], limit=1)["results"][0]
+        assert best["chunk_id"] in {c["chunk_id"] for c in chunks}
+        full = conn.execute("SELECT text FROM chunks WHERE chunk_id = %s", [chunks[0]["chunk_id"]]).fetchone()[0]
+        assert chunks[0]["text"] == full  # full chunks, not excerpts
+    assert tools.top_chunks("zzzqqq", corpus) == {} and tools.top_chunks("...", corpus) == {}
+
+
 def test_quote_check_catches_the_smoke_run_failures(conn):
     """Dev smoke run 0 (dev-A01): a quote shortened with '...', and a real quote under the wrong doc_id."""
     tools = Tools(conn)
