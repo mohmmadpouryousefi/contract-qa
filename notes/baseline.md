@@ -53,3 +53,32 @@ is the plan's ("Systems compared", 1).
 - **Estimate before any run:** 100 calls and about 1.32M input tokens (chars / 4), plus 2k output tokens assumed per
   call. That is about **$0.90** at flash-lite prices, against the plan's $0.50 (input only). A 3-contract test costs
   about $0.03.
+
+## Dev run 1 result (2026-12-24)
+
+- **Test first, then the rest.** A test on 3 contracts (committed in b2ffa0d) found no misses, 6 extra yes answers,
+  governing law 3 of 3, and every quote. Its real usage was about 1.1k output tokens per call, with no thinking
+  tokens. The other 97 then ran unchanged, with v1.
+- **The pass:** 100 calls and **$0.5865**, with 0 failed calls. The model gave 691 quotes, and 7 were not found in the
+  contract, so the scorer counts them as fabricated. Records:
+  `data/runs/baseline__gemini-3.5-flash-lite__v1/dev_contracts_run1.jsonl` (per contract) and `dev_run1.jsonl` (per
+  question).
+
+| Type | Questions | F1 | Precision | Recall | Citation precision | Citation recall | Fabricated |
+|---|---|---|---|---|---|---|---|
+| A | 15 | 0.78 | 0.81 | 0.78 | 0.72 | 0.89 | 7 |
+| C-set | 7 | 0.75 | 0.84 | 0.74 | 0.76 | 0.94 | 2 |
+| C-count | 3 | exact 0 of 3; mean abs error 8 (off by −1, +20, +3) | | | 0.43 | | 2 |
+
+- **Weakest recall:** Revenue/Profit Sharing 0.48, Cap On Liability 0.51 and Minimum Commitment 0.53. The model
+  says "no" where the labels say yes.
+- **Weakest precision:** Post-Termination Services 0.50 and Uncapped Liability 0.62. The model says "yes" too often.
+  This is also why C09, the Post-Termination count, is off by +20.
+- **C law questions** (C04 California + Non-Compete, C05 Delaware + Revenue/Profit Sharing) have precision 1.0 and
+  recall 0.5 and 0.4. The law is right for all 11 gold contracts, so every miss comes from the category.
+- **Against the agent:** the only question both have run is A01. The baseline's F1 is 0.97 at about $0.023 (its
+  share of the pass); agent v2 smoke run 0 had F1 0.05 at $0.057. The full comparison is TODO step 6.
+- **Suspected label error (logged, not changed; not yet checked against the CUAD guidelines):**
+  `ABILITYINC_06_15_2020-EX-4.25-SERVICES AGREEMENT`, Post-Termination Services, labelled No. The contract says
+  "Upon expiration or termination of this Agreement for any reason, Provider shall promptly: (a) Deliver to Recipient
+  all documents, work product, and other materials ...", which reads as a post-termination obligation.
