@@ -64,7 +64,8 @@ def main() -> None:
         calls = pd.to_numeric(rows.calls, errors="coerce")
         print(f"\ncalls {int(calls.sum())} (p50 {calls.median():.0f}, max {calls.max():.0f} per question); "
               f"cost ${cost.sum():.4f} (p50 ${cost.median():.4f}, max ${cost.max():.4f}); "
-              f"errors {int((rows.status != 'ok').sum())}\n")
+              f"errors {int((~rows.status.isin(['ok', 'cannot_attempt'])).sum())}, "
+              f"cannot attempt {int((rows.status == 'cannot_attempt').sum())}\n")
 
     print("## Per question\n")
     qids = sorted(set().union(*(set(t.qid) for t in tables)))
@@ -79,6 +80,9 @@ def main() -> None:
                 continue
             r = r.iloc[0]
             subtype = r.subtype
+            if r.status == "cannot_attempt":
+                cells.append("cannot attempt")
+                continue
             if r.status != "ok":
                 cells.append(f"{r.status}: {r.problem}")
                 continue

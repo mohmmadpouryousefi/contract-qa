@@ -267,4 +267,5 @@ results each), and v2's A01 came close at $0.057.
 See `TODO.md` for the order.
 - Search ranking, and the vector-search stage (an embedding run of about 8.8k dev chunks needs your OK and a cost
   estimate first).
-- The two baselines (long-context per contract, fields only) on the same records format.
+- The fields-only baseline. The long-context per-contract baseline is built (`notes/baseline.md`) and not run
+  yet.
