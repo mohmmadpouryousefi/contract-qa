@@ -818,8 +818,12 @@ so a run stops at the first request after its total reached it, with exit code 1
 `GeminiClient` writes one line per request attempt, retries included, to `data/usage_log.jsonl` (`usage_log.py`; not
 committed). `scripts/quota.py` reads it, and `run_agent.py` and `run_baseline.py` print the calls left before they start.
 
-- **The count is local.** It starts with the first call after this change, and it doesn't see other copies of the repo or
-  other tools on the same API key. Failed attempts count too. If the API reports a daily quota error, 0 calls are left.
+- **The count is local.** It doesn't see other copies of the repo or other tools on the same API key. Failed attempts count
+  too.
+- **The log's first line says when counting started.** If that is after the quota day began, the calls left are shown as
+  unknown until the next reset, because earlier calls were not counted. (The first version showed 500 left on a day whose
+  quota the c3 replay had used up.)
+- **If the API reported a daily quota error today, 0 calls are left,** whatever the count says.
 - **Expected calls of an agent run** are an estimate from the v4-b5 and v5-b5 smoke runs: 7 for a question about one
   contract; across contracts, 5 turns plus one check per condition. That gives 180 for the smoke set at batch 5 (v5: 166).
   The warning uses this number, because the worst case (950) would never fit. It only warns; the run still starts.

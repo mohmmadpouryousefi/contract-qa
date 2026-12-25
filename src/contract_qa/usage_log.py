@@ -4,9 +4,12 @@ GeminiClient records every request attempt, retries included, as one line of dat
 UTC time, model, and the result: "ok", the HTTP error code, or the exception's name if no response came; for a quota
 error also its quotaIds. No question or contract text is logged.
 
-The count is local. It knows nothing of requests from before the log existed, from another copy of the repo or from
-another tool on the same API key, so the real number of calls left can be lower. It counts failed attempts too, which
-the API may not. Once the API itself reports a daily quota error, no calls are left that day, whatever the count says.
+The log's first line records when counting started. If that is after the current quota day began, calls may have been made
+before it, so the number left is unknown until the next reset. Once the API itself reports a daily quota error, no calls
+are left that day, whatever the count says.
+
+The count is local: it knows nothing of requests from another copy of the repo or another tool on the same API key, so the
+real number left can be lower. It counts failed attempts too, which the API may not.
 """
 
 import contextlib
@@ -24,6 +27,8 @@ QUOTA_TZ = ZoneInfo("America/Los_Angeles")  # Gemini's daily quotas reset at mid
 LOCAL_TZ = ZoneInfo("Europe/Vienna")
 DAILY_LIMITS = {"gemini-3.5-flash-lite": 500}  # requests per day, free tier
 LIMITS_ENV = "GEMINI_DAILY_LIMITS"  # overrides, in the shell or .env: "gemini-3.5-flash-lite=1000,other-model=250"
+
+COUNTING_STARTED = "counting_started"
 
 _lock = threading.Lock()
 
@@ -47,32 +52,66 @@ def quota_ids(error: BaseException) -> list[str]:
 def record(model: str, error: BaseException | None = None) -> None:
     """Log one finished request attempt. Never raises: a run matters more than its log. Safe from several threads."""
     try:
-        entry = {"time": datetime.now(UTC).isoformat(timespec="milliseconds"), "model": model, "result": "ok"}
+        entry = {"time": _now(), "model": model, "result": "ok"}
         if error is not None:
             entry["result"] = getattr(error, "code", None) or type(error).__name__
             if ids := quota_ids(error):
                 entry["quota_ids"] = ids
         line = json.dumps(entry) + "\n"
-        with _lock, LOG_PATH.open("a", encoding="utf-8") as f:
-            f.write(line)
+        with _lock:
+            _start_if_new()
+            with LOG_PATH.open("a", encoding="utf-8") as f:
+                f.write(line)
     except Exception as e:  # noqa: BLE001
-        with contextlib.suppress(Exception):
-            print(f"warning: API call not counted in {LOG_PATH}: {type(e).__name__}: {e}", file=sys.stderr)
+        _warn("API call not counted", e)
 
 
-def read_log() -> list[dict]:
-    """The log's entries, "time" as an aware datetime. Unreadable lines (e.g. cut off by a crash) are skipped."""
-    entries = []
+def start_counting() -> None:
+    """Write the log's first line, with the time, if there is no log yet. Never raises, like record."""
+    try:
+        with _lock:
+            _start_if_new()
+    except Exception as e:  # noqa: BLE001
+        _warn("counting not started", e)
+
+
+def _start_if_new() -> None:
+    if not LOG_PATH.exists() or not LOG_PATH.stat().st_size:
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": _now(), "event": COUNTING_STARTED}) + "\n")
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _warn(what: str, e: Exception) -> None:
+    with contextlib.suppress(Exception):
+        print(f"warning: {what} in {LOG_PATH}: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+@dataclass
+class Log:
+    started: datetime | None  # when counting started: the log's earliest line; None without a log
+    entries: list[dict]  # one per request attempt, "time" as an aware datetime
+
+
+def read_log() -> Log:
+    """Unreadable lines (e.g. cut off by a crash) are skipped."""
+    started, entries = None, []
     if not LOG_PATH.exists():
-        return entries
+        return Log(started, entries)
     for line in LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             e = json.loads(line)
-            entries.append({"model": e["model"], "result": e["result"], "quota_ids": e.get("quota_ids", []),
-                            "time": datetime.fromisoformat(e["time"]).astimezone(UTC)})
+            t = datetime.fromisoformat(e["time"]).astimezone(UTC)
+            if e.get("event") != COUNTING_STARTED:
+                entries.append({"model": e["model"], "result": e["result"], "quota_ids": e.get("quota_ids", []),
+                                "time": t})
+            started = t if started is None else min(started, t)
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-    return entries
+    return Log(started, entries)
 
 
 def daily_limits() -> dict[str, int]:
@@ -90,6 +129,10 @@ def quota_day(now: datetime) -> date:
     return now.astimezone(QUOTA_TZ).date()
 
 
+def day_start(now: datetime) -> datetime:
+    return datetime.combine(quota_day(now), time(), QUOTA_TZ)
+
+
 def next_reset(now: datetime) -> datetime:
     """The next midnight in Los Angeles, in Vienna time (usually 09:00; 08:00 while only the US has summer time)."""
     return datetime.combine(quota_day(now) + timedelta(days=1), time(), QUOTA_TZ).astimezone(LOCAL_TZ)
@@ -103,56 +146,63 @@ class Usage:
     calls: int
     failed: int  # of the calls
     daily_errors: list[dict]  # the entries that report a daily quota
+    started: datetime | None  # when counting started
+    whole_day: bool  # counting started before the quota day did, so calls is the whole day's count
 
     @property
     def left(self) -> int | None:
+        """None: unknown. The API's own daily quota error decides before any count."""
         if self.daily_errors:
             return 0
-        return None if self.limit is None else max(0, self.limit - self.calls)
+        if self.limit is None or not self.whole_day:
+            return None
+        return max(0, self.limit - self.calls)
+
+    @property
+    def left_text(self) -> str:
+        if self.daily_errors:
+            return f"left: 0 (daily quota error at {_hhmm(self.daily_errors[-1]['time'])})"
+        if not self.whole_day:
+            return ("left: unknown (counting has not started)" if self.started is None else
+                    f"left: unknown (counting started at {_hhmm(self.started)})")
+        if self.limit is None:
+            return f"left: unknown (no daily limit known, set {LIMITS_ENV})"
+        return f"left: {self.left}"
 
 
-def usage_today(model: str, now: datetime | None = None, entries: list[dict] | None = None) -> Usage:
-    today = quota_day(now or datetime.now(UTC))
-    mine = [e for e in (read_log() if entries is None else entries)
-            if e["model"] == model and quota_day(e["time"]) == today]
+def _hhmm(t: datetime) -> str:
+    return f"{t.astimezone(LOCAL_TZ):%H:%M}"
+
+
+def usage_today(model: str, now: datetime | None = None, log: Log | None = None) -> Usage:
+    now = now or datetime.now(UTC)
+    log = log or read_log()
+    mine = [e for e in log.entries if e["model"] == model and quota_day(e["time"]) == quota_day(now)]
     return Usage(model, daily_limits().get(model), len(mine), sum(e["result"] != "ok" for e in mine),
-                 [e for e in mine if any("PerDay" in q for q in e["quota_ids"])])
-
-
-def log_note(entries: list[dict], now: datetime) -> str | None:
-    """A caution if the log can't cover the whole of today."""
-    if not entries:
-        return f"{LOG_PATH} has no entries: calls made today before counting started are not included"
-    first = min(e["time"] for e in entries)
-    if quota_day(first) == quota_day(now):
-        return (f"the log starts today at {first.astimezone(LOCAL_TZ):%H:%M} Vienna time: earlier calls today are not "
-                "included")
-    return None
+                 [e for e in mine if any("PerDay" in q for q in e["quota_ids"])],
+                 log.started, log.started is not None and log.started <= day_start(now))
 
 
 def before_run(model: str, expected: int, at_most: int | None = None, now: datetime | None = None) -> str:
-    """What a run script prints before it starts: the calls left today, and a warning if the expected calls don't fit.
-    at_most: the worst case, if it differs; not fitting that is only a note."""
+    """What a run script prints before it starts: the calls left today, and a warning if that is unknown or the expected
+    calls don't fit. at_most: the worst case, if it differs; not fitting that is only a note."""
+    start_counting()
     now = now or datetime.now(UTC)
     try:
-        entries = read_log()
+        log = read_log()
     except OSError as e:  # the log must not stop a run, and no count is better than a wrong one
-        return f"API calls left today: unknown, {LOG_PATH} can't be read ({type(e).__name__}: {e})"
-    u = usage_today(model, now, entries)
+        return f"WARNING: API calls today: left: unknown ({LOG_PATH} can't be read: {type(e).__name__}: {e})"
+    u = usage_today(model, now, log)
     reset = f"{next_reset(now):%a %H:%M} Vienna time"
-    if u.left is None:
-        lines = [f"API calls today: {u.calls}; no daily limit known for {model} (set {LIMITS_ENV})"]
-    else:
-        limit = "?" if u.limit is None else u.limit
-        lines = [f"API calls left today: {u.left} of {limit} ({u.calls} made, local count); next reset {reset}"]
-    if note := log_note(entries, now):
-        lines.append(f"  note: {note}")
-    if u.daily_errors:
-        lines.append(f"  the API reported its daily quota as used up at "
-                     f"{u.daily_errors[-1]['time'].astimezone(LOCAL_TZ):%H:%M} Vienna time")
-    if u.left is not None and expected > u.left:
-        lines.append(f"WARNING: about {expected} API calls expected, {u.left} left today: the run will probably stop on "
-                     f"the daily quota. It can be resumed after the reset ({reset}).")
+    limit = "?" if u.limit is None else u.limit
+    lines = [("WARNING: " if u.left is None else "")
+             + f"API calls today: {u.calls} counted, limit {limit}, {u.left_text}; next reset {reset}"]
+    # Without the whole day's count, limit - calls is only the most that can be left.
+    most = u.left if u.left is not None else None if u.limit is None else max(0, u.limit - u.calls)
+    if most is not None and expected > most:
+        lines.append(f"WARNING: about {expected} API calls expected, {'' if u.left is not None else 'at most '}{most} "
+                     f"left today: the run will probably stop on the daily quota. It can be resumed after the reset "
+                     f"({reset}).")
     elif u.left is not None and at_most is not None and at_most > u.left:
         lines.append(f"  the expected calls fit (about {expected}), the worst case ({at_most}) doesn't")
     return "\n".join(lines)

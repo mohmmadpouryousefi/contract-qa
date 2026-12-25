@@ -27,19 +27,29 @@ def quota_error(*ids):
 
 
 def lines(path):
-    return [json.loads(x) for x in path.read_text().splitlines()]
+    """The logged attempts; the first line of the log is the start of the counting."""
+    first, *rest = (json.loads(x) for x in path.read_text().splitlines())
+    assert first["event"] == usage_log.COUNTING_STARTED and all("event" not in e for e in rest)
+    return rest
 
 
-def write(path, *entries):
+def write(path, *entries, started=datetime(2026, 1, 1, tzinfo=UTC)):
     """entries: (time, result, quota_ids)"""
-    path.write_text("".join(json.dumps({"time": t.isoformat(), "model": MODEL, "result": r, "quota_ids": q}) + "\n"
+    start = json.dumps({"time": started.isoformat(), "event": usage_log.COUNTING_STARTED}) + "\n"
+    path.write_text(start + "".join(json.dumps({"time": t.isoformat(), "model": MODEL, "result": r, "quota_ids": q}) + "\n"
                             for t, r, q in entries))
 
 
 def calls_today(path, n):
-    """A log that started days ago, with n calls just now."""
-    now = datetime.now(UTC)
-    write(path, (now - timedelta(days=3), "ok", []), *[(now, "ok", [])] * n)
+    write(path, *[(datetime.now(UTC), "ok", [])] * n)
+
+
+def hhmm(t):
+    return f"{t.astimezone(usage_log.LOCAL_TZ):%H:%M}"
+
+
+def unknown(started):
+    return f"left: unknown (counting started at {hhmm(started)})"
 
 
 def test_every_attempt_is_one_line(monkeypatch, usage_log_path):
@@ -74,7 +84,7 @@ def test_a_logging_error_never_stops_a_run(monkeypatch, tmp_path, capsys):
 
 def test_an_unreadable_log_doesnt_stop_a_run(monkeypatch, tmp_path):
     monkeypatch.setattr(usage_log, "LOG_PATH", tmp_path)  # a directory
-    assert usage_log.before_run(MODEL, 1).startswith("API calls left today: unknown")
+    assert usage_log.before_run(MODEL, 1).startswith("WARNING: API calls today: left: unknown")
     usage_log.record(MODEL)
 
 
@@ -104,7 +114,39 @@ def test_the_day_starts_at_midnight_in_los_angeles(usage_log_path):
         f.write('{"time": "2026-12-25T1\n[1]\n')  # damaged lines are skipped
     u = usage_log.usage_today(MODEL, midnight + timedelta(hours=1))
     assert (u.calls, u.failed, u.limit, u.left, u.daily_errors) == (2, 1, 500, 498, [])
-    assert usage_log.usage_today("other", midnight).left is None
+    other = usage_log.usage_today("other", midnight)
+    assert other.left is None and "no daily limit known" in other.left_text
+
+
+def test_counting_started_is_recorded_once(usage_log_path):
+    assert usage_log.read_log().started is None
+    usage_log.start_counting()
+    started = usage_log.read_log().started
+    assert abs(datetime.now(UTC) - started) < timedelta(minutes=1)
+    usage_log.start_counting()
+    usage_log.record(MODEL)
+    assert len(lines(usage_log_path)) == 1 and usage_log.read_log().started == started
+
+
+def test_left_is_unknown_if_counting_started_after_the_day_began(usage_log_path):
+    midnight = datetime(2026, 12, 25, 8, tzinfo=UTC)
+    now = midnight + timedelta(hours=5)
+    for started, left, text in ((midnight, 499, "left: 499"),
+                                (midnight + timedelta(minutes=5), None, "left: unknown (counting started at 09:05)")):
+        write(usage_log_path, (now, "ok", []), started=started)
+        u = usage_log.usage_today(MODEL, now)
+        assert (u.calls, u.left, u.left_text) == (1, left, text)
+    # The next quota day is counted from its beginning.
+    assert usage_log.usage_today(MODEL, now + timedelta(days=1)).left == 500
+
+
+def test_a_daily_quota_error_decides_before_the_start_of_counting(usage_log_path):
+    now = datetime(2026, 12, 25, 13, tzinfo=UTC)
+    write(usage_log_path, (now, 429, [PER_DAY]), started=now)
+    u = usage_log.usage_today(MODEL, now)
+    assert (u.calls, u.left, u.left_text) == (1, 0, "left: 0 (daily quota error at 14:00)")
+    # Yesterday's error doesn't count.
+    assert usage_log.usage_today(MODEL, now + timedelta(days=1)).left == 500
 
 
 @pytest.mark.parametrize("now, reset", [
@@ -137,16 +179,22 @@ def test_limits_are_configurable(monkeypatch):
 
 def test_quota_script(monkeypatch, usage_log_path, capsys):
     quota = script("quota")
-    assert run(quota, monkeypatch) == 0
-    out = capsys.readouterr().out
-    assert "Daily quota errors today: none" in out and "has no entries" in out
+
+    def row():
+        assert run(quota, monkeypatch) == 0
+        out = capsys.readouterr().out
+        return next(x for x in out.splitlines() if x.startswith(MODEL)).split(maxsplit=4)[1:], out
+
+    cells, out = row()  # no log yet: this run starts the counting
+    assert cells == ["0", "0", "500", unknown(usage_log.read_log().started)]
+    assert "Daily quota errors today: none" in out
+    calls_today(usage_log_path, 2)
+    assert row()[0] == ["2", "0", "500", "left: 498"]
     now = datetime.now(UTC)
-    write(usage_log_path, (now - timedelta(days=3), "ok", []), (now, "ok", []), (now, 429, [PER_DAY]))
-    assert run(quota, monkeypatch) == 0
-    out = capsys.readouterr().out
-    row = next(x for x in out.splitlines() if x.startswith(MODEL))
-    assert row.split() == [MODEL, "2", "1", "500", "0"]
-    assert PER_DAY in out and "Vienna time" in out and "Note" not in out
+    for start in (now, now - timedelta(days=3)):
+        write(usage_log_path, (now, "ok", []), (now, 429, [PER_DAY]), started=start)
+        cells, out = row()
+        assert cells == ["2", "1", "500", f"left: 0 (daily quota error at {hhmm(now)})"] and PER_DAY in out
 
 
 def test_run_agent_prints_the_calls_left_and_warns(models, monkeypatch, tmp_path, usage_log_path, capsys):  # noqa: F811
@@ -159,9 +207,23 @@ def test_run_agent_prints_the_calls_left_and_warns(models, monkeypatch, tmp_path
         calls_today(usage_log_path, made)
         assert run(ra, monkeypatch, *args) == 0
         out = capsys.readouterr().out
-        assert "about 52 API calls" in out and f"API calls left today: {left} of 500" in out
+        assert "about 52 API calls" in out and f"limit 500, left: {left};" in out
         assert ("WARNING" in out) == warned and ("worst case (190) doesn't" in out) != warned
+
+    now = datetime.now(UTC)
+    write(usage_log_path, (now, "ok", []), started=now)
+    assert run(ra, monkeypatch, *args) == 0
+    out = capsys.readouterr().out
+    assert f"WARNING: API calls today: 1 counted, limit 500, {unknown(now)}" in out and "fit" not in out
+    write(usage_log_path, *[(now, "ok", [])] * 460, started=now)  # can't fit, whatever was made before
+    assert run(ra, monkeypatch, *args) == 0
+    assert "52 API calls expected, at most 40 left" in capsys.readouterr().out
+    write(usage_log_path, (now, 429, [PER_DAY]), started=now)
+    assert run(ra, monkeypatch, *args) == 0
+    out = capsys.readouterr().out
+    assert "left: 0 (daily quota error" in out and "52 API calls expected, 0 left" in out
     assert models.calls == 0
+    calls_today(usage_log_path, 449)
 
     # With --yes the warning doesn't refuse the run, and the run's own calls are counted.
     monkeypatch.setattr(ra.db, "reader_conn", lambda corpus: nullcontext())
@@ -182,5 +244,14 @@ def test_run_baseline_prints_the_calls_left_and_warns(models, monkeypatch, tmp_p
         calls_today(usage_log_path, made)
         assert run(rb, monkeypatch, "--run", "2") == 0
         out = capsys.readouterr().out
-        assert f"API calls left today: {left} of 500" in out and ("WARNING" in out) == warned
+        assert f"limit 500, left: {left};" in out and ("WARNING" in out) == warned
+
+    now = datetime.now(UTC)
+    write(usage_log_path, (now, "ok", []), started=now)
+    assert run(rb, monkeypatch, "--run", "2") == 0
+    assert f"WARNING: API calls today: 1 counted, limit 500, {unknown(now)}" in capsys.readouterr().out
+    write(usage_log_path, (now, 429, [PER_DAY]), started=now)
+    assert run(rb, monkeypatch, "--run", "2") == 0
+    out = capsys.readouterr().out
+    assert "left: 0 (daily quota error" in out and "WARNING: about 3 API calls expected, 0 left" in out
     assert models.calls == 0
