@@ -790,6 +790,29 @@ c3 stays in `checks.py` only so the replay can be reproduced.
 - **Smoke run, expected:** about 125–165 requests and $0.28–0.36 (v5: 166 and $0.371), depending mostly on whether the
   model runs a check for C03's governing law or uses `query_contracts`. Worst case 950 requests and $18.86.
 
+### Rule for changing v6 after the smoke run (written before the run)
+
+After the smoke run, v6 is changed **only for a bug**. These are the bugs:
+
+1. an API or schema error;
+2. the same condition checked twice under two numbers;
+3. a condition of the question that was never checked;
+4. an answer built from the wrong checks.
+
+**Low scores are not a reason to change it.** Each of the four is looked for in the record of every cross-contract
+question of the smoke set, whatever its score. A fix gets a new version and a correction note, as always; the v6 record
+stays.
+
+### Cost limit for runs
+
+`run_agent.py` and `run_baseline.py` take `--max-cost USD` (`budget.py`). Every request is checked against the limit first,
+so a run stops at the first request after its total reached it, with exit code 1; it can be resumed with a higher limit.
+
+- **The total includes what the run's files already cost:** the records, cached verdicts no record used, and the turns of
+  interrupted questions. Those turns are in no record, so a stopped run writes their cost to `{corpus}_run{n}_unsaved.jsonl`.
+- **It can pass the limit** by the requests already running, one per check worker.
+- **Not counted:** the turns of a question whose process was killed instead of stopping by itself.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the
