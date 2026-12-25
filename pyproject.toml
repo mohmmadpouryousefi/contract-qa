@@ -1,7 +1,7 @@
 [project]
 name = "contract-qa"
 version = "0.1.0"
-description = "Add your description here"
+description = "Answers questions about a corpus of contracts, citing the exact clauses, and is evaluated against CUAD's expert labels"
 readme = "README.md"
 authors = [
     { name = "Mohammadtaghi Pouryousefi Koudehi", email = "a12407119@unet.univie.ac.at" }
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-contract-qa = "contract_qa:main"
+contract-qa = "contract_qa.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.14,<0.14.0"]
