@@ -13,6 +13,10 @@ are cached in {corpus}_run{n}_checks.jsonl so a resumed question doesn't pay twi
 the default goes in the directory name (v3-b5). The dry run prints the worst-case cost. Only the question text is
 sent to the model.
 
+--max-cost USD stops the run, resumably and with exit code 1, at the first request after its total reached the limit.
+The total includes what the run's files already cost (contract_qa.budget). When a run stops inside a question, the cost
+of that question's own turns goes to {corpus}_run{n}_unsaved.jsonl, because it is in no record.
+
 Dev only until protocol step 4: the corpus comes from the question file, and a test file is refused without
 --i-have-committed-the-decision-criteria.
 """
@@ -24,6 +28,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from contract_qa import agent, checks, db
+from contract_qa.budget import Budget, agent_run_cost
 from contract_qa.checks import Checker
 from contract_qa.gemini import DEFAULT_MODEL, GeminiClient
 from contract_qa.questions import VERSION
@@ -46,6 +51,8 @@ def main() -> None:
     parser.add_argument("--qids", nargs="+", help="only these questions")
     parser.add_argument("--smoke", type=Path, nargs="?", const=SMOKE, help="only the smoke set's questions, as run 0")
     parser.add_argument("--sleep", type=float, default=0.0, help="seconds between API calls (rate limits)")
+    parser.add_argument("--max-cost", type=float, metavar="USD",
+                        help="stop when the run's total, including what its files already cost, reaches this")
     parser.add_argument("--yes", action="store_true", help="start the run (costs API calls)")
     parser.add_argument("--i-have-committed-the-decision-criteria", dest="confirmed", action="store_true")
     args = parser.parse_args()
@@ -71,6 +78,11 @@ def main() -> None:
     done = set()
     if out.exists():
         done = {json.loads(line)["qid"] for line in out.read_text(encoding="utf-8").splitlines() if line.strip()}
+    checks_path, unsaved = (out.with_name(f"{corpus}_run{args.run}_{x}.jsonl") for x in ("checks", "unsaved"))
+    try:
+        budget = Budget(args.model, args.max_cost, spent=agent_run_cost(out, checks_path, unsaved))
+    except ValueError as e:
+        parser.error(str(e))
     todo = [q for q in questions if q["qid"] not in done and (not args.qids or q["qid"] in args.qids)]
     if args.limit is not None:
         todo = todo[:args.limit]
@@ -79,16 +91,17 @@ def main() -> None:
     print(f"{out}: {len(done)} done, {len(todo)} to run ({corpus} corpus, {args.model}, agent "
           f"{tag}); at most {len(todo) * max_calls} API calls"
           + (f", worst case ${len(todo) * ceiling:.2f} (${ceiling:.2f} per question)" if ceiling else ""))
+    print(f"spent so far ${budget.spent:.4f}; "
+          + (f"stops at ${budget.limit:.2f}" if budget.limit else "no cost limit (--max-cost)"))
     if not todo or not args.yes:
         if todo:
             print("Not started: pass --yes to run.")
         return
 
-    client = GeminiClient(args.model, sleep=args.sleep)
+    client = GeminiClient(args.model, sleep=args.sleep, budget=budget)
     out.parent.mkdir(parents=True, exist_ok=True)
     checker = Checker(client, batch=args.check_batch, run=args.run, workers=args.check_workers,
-                      cache_path=out.with_name(f"{corpus}_run{args.run}_checks.jsonl")) if uses_checks else None
-    total = 0.0
+                      cache_path=checks_path) if uses_checks else None
     with db.reader_conn(corpus) as conn, out.open("a", encoding="utf-8") as f:
         tools = Tools(conn, checker)
         for i, q in enumerate(todo, 1):
@@ -96,7 +109,13 @@ def main() -> None:
                 record = agent.answer(q["text"], client, tools, version=args.version, qid=q["qid"])
             except Exception as e:  # noqa: BLE001  the API still failing after retries: stop, resumable
                 print(f"[{i}/{len(todo)}] {q['qid']} stopped: {type(e).__name__}: {e}")
-                print(f"total ${total:.4f}; {i - 1} written. Run the same command again to resume from {q['qid']}.")
+                lost = budget.spent - agent_run_cost(out, checks_path, unsaved)
+                if lost > 1e-7:  # this question's own turns: paid, but in no record
+                    with unsaved.open("a", encoding="utf-8") as g:
+                        g.write(json.dumps({"qid": q["qid"], "cost_usd": lost}) + "\n")
+                print(f"run total ${budget.spent:.4f}; {i - 1} written. "
+                      + (f"Cost limit reached: to resume from {q['qid']}, run again with a higher --max-cost."
+                         if budget.reached else f"Run the same command again to resume from {q['qid']}."))
                 raise SystemExit(1) from None
             record = {"qid": q["qid"], "run": args.run, **record}
             if uses_checks:
@@ -104,11 +123,10 @@ def main() -> None:
             f.write(json.dumps(record) + "\n")
             f.flush()
             cost = record["usage"]["cost_usd"] or 0.0
-            total += cost
             print(f"[{i}/{len(todo)}] {q['qid']} {record['status']} {record['steps']} turns, "
                   f"{record['api_calls']} calls ${cost:.4f}"
                   + (f"  {record['problem']}" if record["problem"] else ""))
-    print(f"total ${total:.4f}")
+    print(f"run total ${budget.spent:.4f}")
 
 
 if __name__ == "__main__":

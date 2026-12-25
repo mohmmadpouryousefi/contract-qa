@@ -7,6 +7,7 @@
 - The model's own Content objects are kept in the history (they carry thought signatures that must be sent back).
 - 429 and 5xx are retried with waits, as in the extractor's run_extraction.py; so are dropped connections and
   timeouts (the transport's network, timeout and protocol errors), which once stopped a run at its 56th call.
+- With a Budget, every request is checked against the run's cost limit first and its cost is counted after.
 """
 
 import copy
@@ -22,6 +23,7 @@ except ImportError:  # pragma: no cover
     import httpx as _http
 
 from contract_qa.agent import ToolCall, Turn
+from contract_qa.budget import Budget
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 RETRY_CODES = (429, 500, 502, 503, 504)
@@ -94,17 +96,22 @@ class GeminiConversation:
 
 
 class GeminiClient:
-    def __init__(self, model: str = DEFAULT_MODEL, api_key: str | None = None, sleep: float = 0.0):
+    def __init__(self, model: str = DEFAULT_MODEL, api_key: str | None = None, sleep: float = 0.0,
+                 budget: Budget | None = None):
         key = api_key or os.environ.get("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not set (put it in this repo's .env)")
-        self.model, self.sleep = model, sleep
+        self.model, self.sleep, self.budget = model, sleep, budget
         self.client = genai.Client(api_key=key)
 
     def generate(self, contents, config) -> types.GenerateContentResponse:
+        if self.budget:
+            self.budget.check()
         for attempt in range(len(RETRY_WAITS) + 1):
             try:
                 response = self.client.models.generate_content(model=self.model, contents=contents, config=config)
+                if self.budget:
+                    self.budget.add(response.usage_metadata)
                 if self.sleep:
                     time.sleep(self.sleep)
                 return response

@@ -11,6 +11,9 @@ When every contract of the corpus has a verdict, the question records are writte
 questions answered by combining the verdicts, B and D as "cannot_attempt". Each question's usage is its share of the
 whole pass (pass cost / A and C questions); the whole pass is in "pass_usage".
 
+--max-cost USD stops the run, resumably and with exit code 1, at the first contract after its total reached the limit.
+The total includes the contracts already in the run's file.
+
 Dev only until protocol step 4: --corpus test is refused without --i-have-committed-the-decision-criteria.
 """
 
@@ -21,6 +24,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from contract_qa import baseline, cuad
+from contract_qa.budget import Budget, contracts_cost
 from contract_qa.gemini import DEFAULT_MODEL, GeminiClient
 from contract_qa.questions import VERSION as QUESTIONS_VERSION
 
@@ -40,6 +44,8 @@ def main() -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--limit", type=int, help="only the first N contracts not yet done")
     parser.add_argument("--sleep", type=float, default=0.0, help="seconds between API calls (rate limits)")
+    parser.add_argument("--max-cost", type=float, metavar="USD",
+                        help="stop when the run's total, including what its file already cost, reaches this")
     parser.add_argument("--yes", action="store_true", help="start the run (costs API calls)")
     parser.add_argument("--i-have-committed-the-decision-criteria", dest="confirmed", action="store_true")
     args = parser.parse_args()
@@ -51,6 +57,10 @@ def main() -> None:
     paths = {c.doc_id: c.txt_path for c in cuad.load_contracts() if c.doc_id in set(doc_ids)}  # paths only
     out_dir = Path(f"data/runs/baseline__{args.model}__{baseline.VERSION}")
     cache_path = out_dir / f"{args.corpus}_contracts_run{args.run}.jsonl"
+    try:
+        budget = Budget(args.model, args.max_cost, spent=contracts_cost(cache_path))
+    except ValueError as e:
+        parser.error(str(e))
     done = {r["doc_id"] for r in read_jsonl(cache_path)}
     todo = [d for d in doc_ids if d not in done]
     if args.limit is not None:
@@ -60,9 +70,11 @@ def main() -> None:
     est = (input_est * 0.30 + len(todo) * OUTPUT_TOKENS_EST * 2.50) / 1e6  # flash-lite prices (pricing.py)
     print(f"{cache_path}: {len(done)} of {len(doc_ids)} contracts done, {len(todo)} to run: {len(todo)} API calls, "
           f"about {input_est:,.0f} input tokens, est. ${est:.2f} (assumes {OUTPUT_TOKENS_EST} output tokens each)")
+    print(f"spent so far ${budget.spent:.4f}; "
+          + (f"stops at ${budget.limit:.2f}" if budget.limit else "no cost limit (--max-cost)"))
 
     if todo and args.yes:
-        client = GeminiClient(args.model, sleep=args.sleep)
+        client = GeminiClient(args.model, sleep=args.sleep, budget=budget)
         out_dir.mkdir(parents=True, exist_ok=True)
         with cache_path.open("a", encoding="utf-8") as f:
             for i, doc_id in enumerate(todo, 1):
@@ -71,7 +83,9 @@ def main() -> None:
                     r = baseline.read_contract(client, text)
                 except Exception as e:  # noqa: BLE001  the API still failing after retries: stop, resumable
                     raise SystemExit(f"[{i}/{len(todo)}] {doc_id} stopped: {type(e).__name__}: {e}\n"
-                                     "Run the same command again to continue.") from None
+                                     f"run total ${budget.spent:.4f}. "
+                                     + ("Cost limit reached: to continue, run again with a higher --max-cost."
+                                        if budget.reached else "Run the same command again to continue.")) from None
                 checks = baseline.check_quotes(r["verdicts"], text) if r["verdicts"] else {}
                 record = {"doc_id": doc_id, "run": args.run, "model": args.model,
                           "baseline_version": baseline.VERSION, **r, "quote_status": checks}
