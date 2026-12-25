@@ -22,7 +22,7 @@ import psycopg
 from contract_extractor.verify import check_quote, normalize
 from psycopg import sql as pgsql
 
-from contract_qa import checks
+from contract_qa import bm25, checks
 from contract_qa.cuad import key
 
 ROW_LIMIT = 200
@@ -76,6 +76,7 @@ class Tools:
     def __init__(self, conn: psycopg.Connection | None, checker: "checks.Checker | None" = None):
         self.conn, self.checker = conn, checker
         self._texts: dict[str, str] | None = None
+        self._bm25: dict | None = None  # corpus statistics for BM25: n, avgdl, dl per chunk, df per lexeme
         self.qstate: dict | None = None
 
     # ---------- query_contracts ----------
@@ -236,9 +237,16 @@ class Tools:
     def corpus_doc_ids(self) -> list[str]:
         return [d for (d,) in self.conn.execute("SELECT doc_id FROM contracts ORDER BY doc_id")]
 
-    def top_chunks(self, query: str, doc_ids: list[str], k: int = checks.TOP_K) -> dict[str, list[dict]]:
-        """doc_id -> its k best chunks for the query (match any word, ranked as search_clauses), in contract order.
-        Contracts with no matching chunk are absent."""
+    def ranked_chunks(self, query: str, doc_ids: list[str], k: int, ranking: str = "ts_rank") -> dict[str, list[dict]]:
+        """doc_id -> its k best chunks for the query, best first (ties by chunk order). Contracts with no matching
+        chunk are absent.
+
+        ts_rank: match any word, ranked by ts_rank as search_clauses (agent v3 and v4).
+        bm25: the query's distinct English lexemes, ranked by bm25.score with statistics from this corpus (v5)."""
+        if ranking == "bm25":
+            return self._bm25_ranked(query, doc_ids, k)
+        if ranking != "ts_rank":
+            raise ValueError(f"unknown ranking {ranking!r}")
         words = re.findall(r"[A-Za-z0-9]+", query)
         if not words:
             return {}
@@ -246,11 +254,53 @@ class Tools:
             "SELECT doc_id, chunk_id, ord, text FROM (SELECT doc_id, chunk_id, ord, text, row_number() OVER "
             "(PARTITION BY doc_id ORDER BY ts_rank(tsv, query, 1) DESC, ord) AS rn FROM chunks, "
             "to_tsquery('english', %(q)s) query WHERE tsv @@ query AND doc_id = ANY(%(docs)s)) r "
-            "WHERE rn <= %(k)s ORDER BY doc_id, ord", {"q": " | ".join(words), "docs": doc_ids, "k": k}).fetchall()
+            "WHERE rn <= %(k)s ORDER BY doc_id, rn", {"q": " | ".join(words), "docs": doc_ids, "k": k}).fetchall()
         out: dict[str, list[dict]] = {}
         for doc_id, chunk_id, o, text in rows:
             out.setdefault(doc_id, []).append({"chunk_id": chunk_id, "ord": o, "text": text})
         return out
+
+    def bm25_stats(self, lexemes: list[str]) -> dict:
+        """The corpus's chunk count, mean and per-chunk lengths (positions in tsv), and df of the given lexemes."""
+        if self._bm25 is None:
+            dl = dict(self.conn.execute(
+                "SELECT chunk_id, (SELECT coalesce(sum(array_length(positions, 1)), 0) FROM unnest(tsv)) "
+                "FROM chunks").fetchall())
+            self._bm25 = {"n": len(dl), "avgdl": sum(dl.values()) / len(dl), "dl": dl, "df": {}}
+        df = self._bm25["df"]
+        for lex in lexemes:
+            if lex not in df:
+                df[lex] = self.conn.execute("SELECT count(*) FROM chunks WHERE tsv @@ to_tsquery('simple', %s)",
+                                            [tsquery_term(lex)]).fetchone()[0]
+        return self._bm25
+
+    def _bm25_ranked(self, query: str, doc_ids: list[str], k: int) -> dict[str, list[dict]]:
+        lexemes = sorted({lex for (lex,) in self.conn.execute(
+            "SELECT lexeme FROM unnest(to_tsvector('english', %s))", [query])})
+        if not lexemes:
+            return {}
+        stats = self.bm25_stats(lexemes)
+        rows = self.conn.execute(
+            "SELECT c.chunk_id, c.doc_id, c.ord, c.text, u.lexeme, array_length(u.positions, 1) "
+            "FROM chunks c, unnest(c.tsv) u WHERE c.tsv @@ to_tsquery('simple', %(q)s) AND c.doc_id = ANY(%(docs)s) "
+            "AND u.lexeme = ANY(%(lex)s)",
+            {"q": " | ".join(tsquery_term(lex) for lex in lexemes), "docs": doc_ids, "lex": lexemes}).fetchall()
+        chunks: dict[int, dict] = {}
+        for chunk_id, doc_id, o, text, lex, tf in rows:
+            c = chunks.setdefault(chunk_id, {"chunk_id": chunk_id, "doc_id": doc_id, "ord": o, "text": text, "tf": {}})
+            c["tf"][lex] = tf
+        by_doc: dict[str, list[tuple]] = {}
+        for c in chunks.values():
+            sc = bm25.score(c["tf"], stats["dl"][c["chunk_id"]], stats["avgdl"], stats["df"], stats["n"])
+            by_doc.setdefault(c["doc_id"], []).append((-sc, c["ord"], c))
+        return {d: [{"chunk_id": c["chunk_id"], "ord": c["ord"], "text": c["text"]} for _, _, c in sorted(xs)[:k]]
+                for d, xs in sorted(by_doc.items())}
+
+    def top_chunks(self, query: str, doc_ids: list[str], k: int = checks.TOP_K,
+                   ranking: str = "ts_rank") -> dict[str, list[dict]]:
+        """doc_id -> its k best chunks for the query (ranked_chunks), shown in contract order. Contracts with no
+        matching chunk are absent."""
+        return {d: sorted(cs, key=lambda c: c["ord"]) for d, cs in self.ranked_chunks(query, doc_ids, k, ranking).items()}
 
     def check_contracts(self, criterion: str, query: str, doc_ids: list[str] | None = None,
                         recheck_no_match_of: str | None = None) -> dict:
@@ -359,6 +409,11 @@ class Tools:
             return {"error": f"bad arguments for {name}: {e}"}
         except psycopg.Error as e:
             return {"error": f"{type(e).__name__}: {str(e).strip()}"}
+
+
+def tsquery_term(lexeme: str) -> str:
+    """A lexeme as a quoted tsquery operand (matched as is, never read as an operator)."""
+    return "'" + lexeme.replace("'", "''") + "'"
 
 
 def cap(result: dict, max_chars: int = MAX_RESULT_CHARS) -> dict:

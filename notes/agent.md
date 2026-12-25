@@ -444,6 +444,44 @@ it can't attempt B and D.
   `eval_search.py`: several queries per criterion, phrases, a larger top k, then vector search. Then change the
   recheck so the model can re-judge the "no" contracts with a new query, not only the no_match ones.
 
+## Search measured again: BM25 and more chunks (TODO step 7, 2026-12-25, no API calls)
+
+`eval_search.py` now has `--ranking ts_rank|bm25`, `--top-k` (default 3,5,8,10) and `--set agent --run-file`.
+`--set agent` takes the K1 query of every single-category check-based question in a run file, which for the v4-b5
+smoke run means A01, A08, A14 and C08: 155 gold contracts. Both rankings go through `Tools.ranked_chunks`, the
+retrieval `check_contracts` uses.
+
+- **BM25** (`bm25.py`): k1 = 1.2, b = 0.75, idf = ln(1 + (N − df + 0.5) / (df + 0.5)). It uses English lexemes from
+  the chunk `tsvector`: tf is a lexeme's number of positions, and dl is the chunk's total positions. N, df and the
+  average length come from the corpus database being searched. Each query lexeme counts once, and ties are broken
+  by chunk order. No labels are used.
+- **From the shelved branch** (`shelved/rarity-search`), the lexeme handling was reused: query words to English
+  lexemes, and quoted `simple` tsquery terms. Not reused:
+  - its `terms` table (a schema change; df is counted at query time instead);
+  - its rarity score and its rule that ignores common words;
+  - its `search_clauses` change.
+
+Share of (category, gold contract) pairs whose labelled clause is in a contract's top k chunks:
+
+| Queries | Ranking | Pairs | top 3 | top 5 | top 8 | top 10 |
+|---|---|---|---|---|---|---|
+| Agent K1 queries (v4-b5 run 0) | ts_rank | 155 | 62% | **72%** | **80%** | 83% |
+| Agent K1 queries (v4-b5 run 0) | bm25 | 155 | 73% | **79%** | **88%** | 89% |
+| 15 A question texts | ts_rank | 547 | 59% | **68%** | 76% | 79% |
+| 15 A question texts | bm25 | 547 | 69% | 76% | **82%** | 85% |
+| `queries_v1` keywords | ts_rank | 547 | 79% | 86% | 91% | 93% |
+| `queries_v1` keywords | bm25 | 547 | 81% | 86% | 91% | 92% |
+
+- **The reference numbers match exactly:** agent queries 72 / 80 (ts_rank) and 79 / 88 (bm25) at top 5 / 8;
+  question texts 68 at top 5 (ts_rank) and 82 at top 8 (bm25). The keyword row reproduces the committed starting
+  point (79% / 86% at top 3 / 5).
+- **BM25 helps long, natural-language queries, which are what the agent writes.** On the agent's queries, top 8 goes
+  from 80% to 88%. Exclusivity goes from 56% to 79%, and Anti-Assignment reaches 100%. On short hand-written keywords
+  the two rankings tie. ts_rank counts how often any matched word occurs, so "party" and "agreement" outweigh rare
+  words; BM25's idf down-weights them.
+- **Together, BM25 and 8 chunks** move the agent queries from 72% (v4: ts_rank, top 5) to 88%. That is v5.
+- Still weak with BM25 at top 8 on the agent's queries: Non-Compete 74%, Exclusivity and IP Ownership 79–80%.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the
