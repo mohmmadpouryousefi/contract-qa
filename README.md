@@ -124,4 +124,4 @@ The contracts and labels are from CUAD v1 by The Atticus Project, licensed
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). They are downloaded, not stored in this repository, but the
 saved runs in `data/runs/` quote passages from them.
 
-The code has no license yet.
+The code is released under the [MIT License](LICENSE). It does not cover the CUAD text quoted in `data/runs/`.

@@ -3,6 +3,8 @@ name = "contract-qa"
 version = "0.1.0"
 description = "Answers questions about a corpus of contracts, citing the exact clauses, and is evaluated against CUAD's expert labels"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Mohammadtaghi Pouryousefi Koudehi", email = "a12407119@unet.univie.ac.at" }
 ]
