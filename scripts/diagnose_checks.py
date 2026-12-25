@@ -10,8 +10,9 @@ A missed gold contract is a search miss (its clause was never shown), a reading 
 covered by the check at all (a check on some contracts only). The last table does the same for the final answer, over
 the checks it used. --wrong-yes lists the quotes of the yes verdicts outside the gold. --replay also compares a
 replay_check.py file with the recorded K1: wrong yes answers before and after, and correct yes answers lost (a contract
-in the gold that was yes and no longer is, whatever was gained elsewhere). Dev only: this reads labels, so it is
-diagnosis, never part of a system. No API calls.
+in the gold that was yes and no longer is, whatever was gained elsewhere). Contracts a stopped replay never judged are
+"not judged", not errors or lost answers; an incomplete question is said to be incomplete, gets no scores and is left
+out of the totals. Dev only: this reads labels, so it is diagnosis, never part of a system. No API calls.
 """
 
 import argparse
@@ -32,9 +33,21 @@ def main() -> None:
     parser.add_argument("--replay", type=Path, help="a replay_check.py verdict file to score the same way")
     parser.add_argument("--wrong-yes", action="store_true", help="list the quotes of yes verdicts outside the gold")
     args = parser.parse_args()
-    changes = [diagnose(args, qid) for qid in args.qid.split(",")]
+    changes = {qid: diagnose(args, qid) for qid in args.qid.split(",")}
     if args.replay and len(changes) > 1:
-        print(f"## all of {args.qid}\n\n{change_line(sum(changes, Counter()))}")
+        print(totals(changes))
+
+
+def totals(changes: dict[str, Counter | None]) -> str:
+    """The replay's totals over the complete questions; None marks an incomplete one."""
+    complete = [q for q, n in changes.items() if n is not None]
+    incomplete = [q for q, n in changes.items() if n is None]
+    lines = [f"## replay totals: {', '.join(complete) or 'no complete question'}", ""]
+    if incomplete:
+        lines.append(f"INCOMPLETE, left out of the totals: {', '.join(incomplete)}")
+    if complete:
+        lines.append(change_line(sum((changes[q] for q in complete), Counter())))
+    return "\n".join(lines)
 
 
 def change_line(n: Counter) -> str:
@@ -54,7 +67,7 @@ def compare(before: dict[str, dict], after: dict[str, dict], gold: set[str], ign
 
 def replay_verdicts(path: Path, qid: str, recorded: dict[str, dict]) -> dict[str, dict]:
     """A replay file's verdicts for one question, as the recorded check's rows (same chunks). A contract the replay
-    has no verdict for is an error."""
+    has no verdict for is "not_judged"; "error" is a call that was made and gave no valid verdict."""
     out = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         entry = json.loads(line)
@@ -66,11 +79,13 @@ def replay_verdicts(path: Path, qid: str, recorded: dict[str, dict]) -> dict[str
                         "quote": v["quote"], "reason": v.get("reason"),
                         "chunk_ids": recorded[key[-1]].get("chunk_ids", [])}
     for doc_id, v in recorded.items():
-        out.setdefault(doc_id, v if v["status"] == "no_match" else {**v, "status": "error"})
+        out.setdefault(doc_id, v if v["status"] == "no_match" else {
+            "status": "not_judged", "chunk_ids": v.get("chunk_ids", [])})
     return out
 
 
-def diagnose(args: argparse.Namespace, qid: str) -> Counter:
+def diagnose(args: argparse.Namespace, qid: str) -> Counter | None:
+    """Print one question's tables; returns the replay's changes, or None if the replay is incomplete."""
     rec = next(json.loads(line) for line in args.record.read_text(encoding="utf-8").splitlines()
                if line.strip() and json.loads(line)["qid"] == qid)
     q = next(json.loads(line) for line in Path(f"data/questions/{qid.split('-')[0]}_v1.jsonl").read_text(
@@ -141,6 +156,12 @@ def diagnose(args: argparse.Namespace, qid: str) -> Counter:
         return Counter()
     recorded = {v["doc_id"]: v for v in rec["checks"]["K1"]["verdicts"]}
     new = replay_verdicts(args.replay, qid, recorded)
+    unjudged = sum(v["status"] == "not_judged" for v in new.values())
+    if unjudged:
+        to_judge = sum(v["status"] != "no_match" for v in new.values())
+        print(f"## {qid} replay of K1 ({args.replay.name}): INCOMPLETE\n\n{to_judge - unjudged} of {to_judge} contracts "
+              f"judged, {unjudged} not judged; not scored and left out of the totals\n")
+        return None
     table(f"{qid} replay of K1 ({args.replay.name})", new)
     n = compare(recorded, new, gold, ignore)
     print(change_line(n) + "\n")

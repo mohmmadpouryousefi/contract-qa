@@ -4,6 +4,8 @@ calls, no database."""
 import hashlib
 import importlib.util
 import json
+from collections import Counter
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -224,4 +226,35 @@ def test_diagnosis_counts_lost_answers_and_reads_only_its_question(tmp_path):
         for qid, meets in (("dev-A01", False), ("dev-A08", True))))
     got = dc.replay_verdicts(replay, "dev-A01", before)
     assert got["a"]["status"] == "no" and got["a"]["reason"] == "r"
-    assert got["b"]["status"] == "error"  # not in the file
+    assert got["b"]["status"] == "not_judged"  # not in the file: neither an error nor a lost answer
+
+
+def test_an_incomplete_question_is_named_and_left_out_of_the_totals():
+    dc = script("diagnose_checks")
+    n = Counter(wrong_before=8, wrong_after=5, correct_before=20, correct_after=19, lost=1)
+    text = dc.totals({"dev-A01": n, "dev-A08": n, "dev-C08": None})
+    assert "INCOMPLETE, left out of the totals: dev-C08" in text and "dev-A01, dev-A08" in text.splitlines()[0]
+    assert "wrong yes 16 -> 10" in text and "correct yes 40 -> 38 (2 lost, 0 gained)" in text
+    assert "INCOMPLETE" not in dc.totals({"dev-A01": n, "dev-A08": n})
+    assert "wrong yes" not in dc.totals({"dev-C08": None, "dev-C03": None})
+
+
+def test_a_stopped_replay_exits_with_a_failure_code_and_keeps_its_verdicts(tmp_path, monkeypatch, capsys):
+    rc = script("replay_check")
+    record = tmp_path / "dev_run0.jsonl"
+    record.write_text(json.dumps({"qid": "dev-A01", "run": 0, "model": Judge.model, "agent_version": "v5",
+                                  "check_batch": 1, "checks": {"K1": recorded_check()}}) + "\n")
+    judge = Judge(fail_on="Fees are due")  # the API fails on contract c
+    monkeypatch.setattr(rc, "GeminiClient", lambda model, sleep: judge)
+    monkeypatch.setattr(rc.db, "reader_conn", lambda corpus: nullcontext())
+    monkeypatch.setattr(rc, "Tools", lambda conn, checker=None: LocalTools(checker))
+    args = ["replay_check.py", str(record), "dev-A01", "K1", "--batch", "1", "--check-version", "c3", "--workers", "1",
+            "--yes"]
+    monkeypatch.setattr("sys.argv", args)
+    with pytest.raises(SystemExit) as stopped:
+        rc.main()
+    assert stopped.value.code == 1 and "stopped" in capsys.readouterr().out
+    assert (tmp_path / "dev_run0_replay_c3_b1.jsonl").read_text().strip()  # a and b are kept
+    judge.fail_on = None
+    rc.main()  # the same command resumes and finishes normally
+    assert "calls made" in capsys.readouterr().out
