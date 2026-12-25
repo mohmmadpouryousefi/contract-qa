@@ -271,7 +271,8 @@ TEMPLATE_PHRASES = set().union(*(phrases(t) for t in [*PREDICATES.values(), RENE
 
 def model_facing_text(version: str) -> str:
     specs = agent.tool_specs(version)
-    return "\n".join([agent.SYSTEM_PROMPTS[version], checks.SYSTEM, json.dumps(specs),
+    system, schema = checks.CHECK_PROMPTS[checks.SETTINGS[version].check_version]
+    return "\n".join([agent.SYSTEM_PROMPTS[version], system, json.dumps(schema), json.dumps(specs),
                       json.dumps([gemini_schema(t["parameters"]) for t in specs])])
 
 

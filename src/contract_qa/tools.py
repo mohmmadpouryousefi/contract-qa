@@ -351,6 +351,8 @@ class Tools:
             row = {"doc_id": doc_id, "status": "error" if v["meets"] is None else "yes" if v["meets"] else "no",
                    "quote": v["quote"], "error": v["error"], "cached": v["cached"],
                    "chunk_ids": [c["chunk_id"] for c in chunks[doc_id]]}
+            if "reason" in v:  # check prompt c3
+                row["reason"] = v["reason"]
             if row["status"] == "yes":
                 row["quote_status"] = check_quote(v["quote"], texts[doc_id])[0]
                 if row["quote_status"] not in ("verified", "near"):
@@ -371,6 +373,34 @@ class Tools:
             out["note"] = ("no_match contracts have no passage with any query word and were not judged; if the "
                            "criterion can be worded differently, check them with recheck_no_match_of and other words")
         return out
+
+    def check_condition(self, criterion: str, query: str, condition: int, doc_ids: list[str] | None = None) -> dict:
+        """check_contracts for agent v6: every check belongs to a numbered condition of the question, and a condition
+        is judged once. A second check of the same condition is refused unless the first judged no contract at all.
+        Different conditions may cover the same contracts."""
+        if self.qstate is not None:
+            condition = int(condition)
+            same = [k for k, c in self.qstate["checks"].items() if c["condition"] == condition
+                    and any(v["status"] != "no_match" for v in c["verdicts"])]
+            if same:
+                return {"error": f"condition {condition} was already checked ({same[0]}); a condition is checked once. "
+                                 "Use that check, or give the next number if this is another condition of the question"}
+        out = self.check_contracts(criterion, query, doc_ids)
+        if "check_id" in out:
+            self.qstate["checks"][out["check_id"]]["condition"] = condition
+            if "note" in out:
+                out["note"] = "no_match contracts have no passage with any query word and were not judged"
+        return out
+
+    def answer_from_check_ids(self, kind: str, check_ids: list[str]) -> dict:
+        """answer_from_checks for agent v6: one check_id per condition, so there is no union of checks."""
+        if not isinstance(check_ids, list) or not check_ids or not all(isinstance(k, str) for k in check_ids):
+            return {"error": "check_ids: a non-empty list with one check_id per condition"}
+        known = (self.qstate or {"checks": {}})["checks"]
+        numbers = [known[k]["condition"] for k in check_ids if k in known]
+        if len(set(numbers)) < len(numbers):
+            return {"error": "check_ids: give one check_id per condition, not two checks of the same condition"}
+        return self.answer_from_checks(kind, [[k] for k in check_ids])
 
     def answer_from_checks(self, kind: str, conditions: list[list[str]]) -> dict:
         """A FinalAnswer dict built in code: the contracts that meet every condition (a condition is met if any of
@@ -401,8 +431,10 @@ class Tools:
     # ---------- dispatch ----------
 
     def call(self, name: str, args: dict) -> dict:
+        once = self.qstate is not None and self.qstate["settings"].one_check_per_condition
         fn = {"query_contracts": self.query_contracts, "search_clauses": self.search_clauses,
-              "get_clause": self.get_clause, "check_contracts": self.check_contracts}.get(name)
+              "get_clause": self.get_clause,
+              "check_contracts": self.check_condition if once else self.check_contracts}.get(name)
         if fn is None:
             return {"error": f"unknown tool {name!r}"}
         try:

@@ -668,6 +668,69 @@ recheck; it was a new check on K1's yes contracts.
 - **Risks to watch in the replay:** a stricter prompt can lose recall, and one replay doesn't measure run-to-run noise. The
   prompt must stay general: no wording from the question templates or category definitions.
 
+## Check prompt c3 and agent v6 (2026-12-25, before any c3 call)
+
+### Check prompt c3
+
+- **Order of the output:** contract, quote, reason (one short sentence), meets. The judge copies the closest passage, says
+  whether it shows every part of the criterion, and only then decides. c1 and c2 decided first and quoted afterwards.
+- **What it tells the judge:** if the quote is only on a related topic, says the opposite, or is only a heading or
+  background, meets is false. Where the criterion lists alternatives or examples, one of them is enough; without that
+  line, "every part" could be read as every alternative.
+- **Every contract gets a quote and a reason,** also a "no". Both are kept in the record, so reading misses can be read
+  directly.
+- **General wording:** no category names and no examples. The heading and background cases are general, but the error types
+  behind the prompt were seen on dev, so this is dev tuning like any other. The 3-word template test covers c3 and its
+  schema, and since this version the older versions' check schemas too.
+- **Key order.** The schema sets `propertyOrdering`. The replay counts the responses whose keys really came in that order.
+
+### Rule for keeping c3 (written before the replay)
+
+The replay judges v5's recorded K1 checks of A01, A08, A14 and C08 again with c3, on exactly the same chunks.
+
+> c3 is kept if the wrong "yes" answers on K1 of A01, A08, A14 and C08 fall clearly from 29, and at most 3 of the 127
+> correct ones are lost.
+
+| K1 of v5-b5 | A01 | A08 | A14 | C08 | All |
+|---|---|---|---|---|---|
+| Wrong yes | 1 | 8 | 9 | 11 | **29** |
+| Correct yes | 69 | 20 | 17 | 21 | **127** |
+
+- **Lost** = a gold contract that was yes in v5's K1 and is not yes in the replay (no, or no verdict). Gold contracts c3
+  newly finds are reported, but don't offset a loss.
+- **"Clearly" has no number yet.** Proposed: at most 20 wrong yes. To be confirmed before the replay starts. For scale:
+  11 of the 17 on A08 and A14 are debatable labels, which a better prompt may not remove. One replay with an
+  unchanged prompt (v4's A01 at batch 5) removed 1 wrong yes and lost 1 correct one.
+- **Scoring:** `diagnose_checks.py ... dev-A01,dev-A08,dev-A14,dev-C08 --replay <file>` prints both numbers per question and
+  in total. It used to read a replay file without looking at the question id; it now reads only its own question.
+- If c3 isn't kept, v6 goes back to c2 (`checks.SETTINGS["v6"]`) before its first run.
+
+### Agent v6 = v5 + c3 (if kept) + one check per condition
+
+- **Conditions are numbered.** `check_contracts` takes a required `condition` (1, 2, ...) and no `recheck_no_match_of`.
+  Code refuses a second check of a condition that already judged a contract, whatever its words or doc_ids. If the first
+  check judged nothing (no passage matched), the condition can be checked again.
+- **Different conditions may cover the same contracts.** C06 and C07 have two clause conditions, so a ban on judging any
+  contract twice would make them unanswerable.
+- **`final_answer_from_checks` takes `check_ids`,** one per condition: no union of checks, so C08's 37 can't happen.
+- **What code can't catch:** the model could number the same condition in other words as condition 2, and answer from that.
+  The prompt says not to. The condition number is in the record, so a run shows whether it happens.
+- **Unchanged from v5:** retrieval (BM25, 8 chunks), the other tools and the rest of the prompt.
+- **v1 to v5 are unchanged.** A test compares hashes of their prompts, tool specs, check prompt, check schema, settings
+  and cost ceiling with those of commit 03617d0.
+- **The default version stays v5** until the replay is scored; `--version v6` selects v6. Its worst case is $2.00 per
+  question (v5: $1.89), because c3 writes more.
+
+### The replay (not started)
+
+`replay_check.py` now takes several questions and `--check-version`. It compares the chunk_ids with the record before any
+call and stops if one differs; all four checks passed this without API calls. Verdicts go to the new file
+`dev_run0_replay_c3_b5.jsonl` next to v5's record.
+
+- **Calls:** 80 (4 checks, 20 each at 5 contracts per call), more only if a call has to be retried.
+- **Cost:** about $0.28–0.34: 496k input tokens, and 52–75k output tokens (v5 wrote 21k), because every contract now gets
+  a quote and a reason.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

@@ -2,13 +2,16 @@
 
     uv run scripts/diagnose_checks.py data/runs/agent__gemini-3.5-flash-lite__v4/dev_run0.jsonl dev-A01
     uv run scripts/diagnose_checks.py ... dev-A01 --replay data/runs/.../dev_run0_replay_b5.jsonl
+    uv run scripts/diagnose_checks.py ... dev-A01,dev-A08 --replay ...    # and the totals over these questions
 
 For each contract of an A or C-set question's check verdicts: is it in the gold, did one of the chunks shown to the
 judge overlap a gold span of the question's categories (the clause "reached" the model), and what did the judge say.
 A missed gold contract is a search miss (its clause was never shown), a reading miss (shown, judged no), or was not
 covered by the check at all (a check on some contracts only). The last table does the same for the final answer, over
-the checks it used. --wrong-yes lists the quotes of the yes verdicts outside the gold. Dev only: this reads labels, so
-it is diagnosis, never part of a system. No API calls.
+the checks it used. --wrong-yes lists the quotes of the yes verdicts outside the gold. --replay also compares a
+replay_check.py file with the recorded K1: wrong yes answers before and after, and correct yes answers lost (a contract
+in the gold that was yes and no longer is, whatever was gained elsewhere). Dev only: this reads labels, so it is
+diagnosis, never part of a system. No API calls.
 """
 
 import argparse
@@ -25,15 +28,53 @@ SPLIT = Path("data/processed/split.json")
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("record", type=Path)
-    parser.add_argument("qid")
+    parser.add_argument("qid", help="one question, or several joined by commas")
     parser.add_argument("--replay", type=Path, help="a replay_check.py verdict file to score the same way")
     parser.add_argument("--wrong-yes", action="store_true", help="list the quotes of yes verdicts outside the gold")
     args = parser.parse_args()
+    changes = [diagnose(args, qid) for qid in args.qid.split(",")]
+    if args.replay and len(changes) > 1:
+        print(f"## all of {args.qid}\n\n{change_line(sum(changes, Counter()))}")
 
+
+def change_line(n: Counter) -> str:
+    return (f"replay against recorded K1: wrong yes {n['wrong_before']} -> {n['wrong_after']} ({n['wrong_removed']} "
+            f"removed, {n['wrong_added']} added); correct yes {n['correct_before']} -> {n['correct_after']} "
+            f"({n['lost']} lost, {n['gained']} gained)")
+
+
+def compare(before: dict[str, dict], after: dict[str, dict], gold: set[str], ignore: set[str] = frozenset()) -> Counter:
+    """Yes verdicts of a recorded check and its replay, against the gold. Counter keeps only positive counts, and a
+    missing one reads 0."""
+    old, new = ({d for d, v in x.items() if v["status"] == "yes"} - ignore for x in (before, after))
+    return Counter(wrong_before=len(old - gold), wrong_after=len(new - gold), wrong_removed=len(old - new - gold),
+                   wrong_added=len(new - old - gold), correct_before=len(old & gold), correct_after=len(new & gold),
+                   lost=len((old - new) & gold), gained=len((new - old) & gold))
+
+
+def replay_verdicts(path: Path, qid: str, recorded: dict[str, dict]) -> dict[str, dict]:
+    """A replay file's verdicts for one question, as the recorded check's rows (same chunks). A contract the replay
+    has no verdict for is an error."""
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        key = json.loads(entry["key"])
+        if key[1] != qid:
+            continue
+        v = entry["verdict"]
+        out[key[-1]] = {"status": "error" if v["meets"] is None else "yes" if v["meets"] else "no",
+                        "quote": v["quote"], "reason": v.get("reason"),
+                        "chunk_ids": recorded[key[-1]].get("chunk_ids", [])}
+    for doc_id, v in recorded.items():
+        out.setdefault(doc_id, v if v["status"] == "no_match" else {**v, "status": "error"})
+    return out
+
+
+def diagnose(args: argparse.Namespace, qid: str) -> Counter:
     rec = next(json.loads(line) for line in args.record.read_text(encoding="utf-8").splitlines()
-               if line.strip() and json.loads(line)["qid"] == args.qid)
-    q = next(json.loads(line) for line in Path(f"data/questions/{args.qid.split('-')[0]}_v1.jsonl").read_text(
-        encoding="utf-8").splitlines() if json.loads(line)["qid"] == args.qid)
+               if line.strip() and json.loads(line)["qid"] == qid)
+    q = next(json.loads(line) for line in Path(f"data/questions/{qid.split('-')[0]}_v1.jsonl").read_text(
+        encoding="utf-8").splitlines() if json.loads(line)["qid"] == qid)
     corpus = q["corpus"]
     ids = set(json.loads(SPLIT.read_text(encoding="utf-8"))[corpus])
     contracts = {c.doc_id: c for c in cuad.load_contracts() if c.doc_id in ids}
@@ -75,13 +116,15 @@ def main() -> None:
         print(f"wrong yes: {len(wrong)}\n")
         if args.wrong_yes:
             for d in wrong:
-                print(f"- {d}: {verdicts[d].get('quote')!r}")
+                reason = verdicts[d].get("reason")
+                print(f"- {d}: {verdicts[d].get('quote')!r}" + (f" ({reason})" if reason else ""))
             print()
 
     for check_id, check in rec.get("checks", {}).items():
-        table(f"{args.qid} {check_id} ({check['criterion'][:60]!r} / {check['query']!r})",
+        table(f"{qid} {check_id} ({check['criterion'][:60]!r} / {check['query']!r})",
               {v["doc_id"]: v for v in check["verdicts"]})
-    finals = [t["args"]["conditions"] for t in rec["trace"] if t["tool"] == "final_answer_from_checks"]
+    finals = [t["args"].get("conditions") or [[k] for k in t["args"]["check_ids"]]  # check_ids: agent v6
+              for t in rec["trace"] if t.get("tool") == "final_answer_from_checks" and not t.get("error")]
     if finals and len(finals[-1]) == 1:  # one condition: the union of its checks
         merged = {}
         for check_id in finals[-1][0]:
@@ -93,20 +136,15 @@ def main() -> None:
                 chunk_ids = (old.get("chunk_ids") or []) + (v.get("chunk_ids") or [])
                 merged[v["doc_id"]] = {**(old if old["status"] in ("yes", "no") and v["status"] != "yes" else v),
                                        "chunk_ids": chunk_ids}
-        table(f"{args.qid} final answer, from {' or '.join(finals[-1][0])}", merged)
-    if args.replay:
-        check = rec["checks"]["K1"]
-        shown = {v["doc_id"]: v for v in check["verdicts"]}
-        replay = {}
-        for line in args.replay.read_text(encoding="utf-8").splitlines():
-            entry = json.loads(line)
-            doc_id = json.loads(entry["key"])[-1]
-            v = entry["verdict"]
-            replay[doc_id] = {"status": "error" if v["meets"] is None else "yes" if v["meets"] else "no",
-                              "chunk_ids": shown[doc_id].get("chunk_ids", [])}
-        for doc_id, v in shown.items():
-            replay.setdefault(doc_id, v if v["status"] == "no_match" else {**v, "status": "error"})
-        table(f"replay of K1 ({args.replay.name})", replay)
+        table(f"{qid} final answer, from {' or '.join(finals[-1][0])}", merged)
+    if not args.replay:
+        return Counter()
+    recorded = {v["doc_id"]: v for v in rec["checks"]["K1"]["verdicts"]}
+    new = replay_verdicts(args.replay, qid, recorded)
+    table(f"{qid} replay of K1 ({args.replay.name})", new)
+    n = compare(recorded, new, gold, ignore)
+    print(change_line(n) + "\n")
+    return n
 
 
 if __name__ == "__main__":

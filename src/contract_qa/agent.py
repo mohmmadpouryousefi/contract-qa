@@ -31,6 +31,9 @@ from contract_qa.tools import CHECK_SPEC, FINAL_FROM_CHECKS_SPEC, TOOL_SPECS, To
 # v5: v4 with check_contracts' retrieval changed only: chunks ranked by BM25, 8 per contract instead of 5
 # (checks.SETTINGS; new check version, so no verdict cache is shared with v4). Prompts, search_clauses and the
 # examples are v4's; the check_contracts description states the new number of passages.
+# v6: v5 with check prompt c3 (quote, reason, then the decision) and a simpler way to combine checks: one check per
+# numbered condition, never a second one for the same condition, no recheck_no_match_of, and final_answer_from_checks
+# takes one check_id per condition. Not the default until c3's replay is scored against its rule (notes/agent.md).
 AGENT_VERSION = "v5"
 MAX_STEPS = 15            # model turns per question
 MAX_INVALID_FINALS = 2    # invalid final answers tolerated (each is sent back with the error)
@@ -107,7 +110,7 @@ FINAL_ANSWER_SPEC = {
     "description": "Give the final structured answer with its citations. Call it once, at the end.",
     "parameters": FinalAnswer.model_json_schema(),
 }
-CHECK_VERSIONS = {"v3", "v4", "v5"}  # versions with check_contracts (their retrieval: checks.SETTINGS)
+CHECK_VERSIONS = {"v3", "v4", "v5", "v6"}  # versions with check_contracts (their retrieval: checks.SETTINGS)
 
 
 def edited(value, edits: list[tuple[str, str]]):
@@ -160,11 +163,51 @@ SYSTEM_PROMPTS["v4"] = edited(SYSTEM_PROMPTS["v3"], V4_PROMPT_EDITS)
 SYSTEM_PROMPTS["v5"] = SYSTEM_PROMPTS["v4"]  # the prompt states no number of passages
 V5_TOP_K = checks.SETTINGS["v5"].top_k
 V5_SPEC_EDITS = [(f"code takes the {checks.TOP_K} passages that best", f"code takes the {V5_TOP_K} passages that best")]
+V6_PROMPT_EDITS = [
+    ("""Contracts with no passage matching the query (no_match) were not judged: if the clause
+  could be worded differently, check them again with recheck_no_match_of and other words. Use one check per
+  condition of the question; for example "with an arbitration clause and a force majeure clause" is two
+  checks.""", """Contracts with no passage matching the query (no_match) were not judged. Use
+  exactly one check per condition of the question and number the conditions 1, 2, ...; for example "with an
+  arbitration clause and a force majeure clause" is conditions 1 and 2. The same condition in other words is not a new
+  condition. A condition can't be checked twice, so choose its criterion and query with care."""),
+    ("""your checks: give the conditions as lists of check_ids (a check and its recheck together are one condition). It
+  lists""", """your checks: give one check_id per condition. It
+  lists"""),
+]
+V6_SPEC_EDITS = [
+    ("""For every contract (or only doc_ids, or only the no_match contracts of an earlier check), code""",
+     "For every contract (or only doc_ids), code"),
+    (f"At most {checks.MAX_CHECKS} checks per question.",
+     f"Each condition of the question is checked once. At most {checks.MAX_CHECKS} checks per question."),
+]
+SYSTEM_PROMPTS["v6"] = edited(SYSTEM_PROMPTS["v5"], V6_PROMPT_EDITS)
+
+
+def _v6_specs() -> list[dict]:
+    """v5's tools with recheck_no_match_of replaced by a condition number, and one check_id per condition at the end."""
+    specs = {s["name"]: s for s in edited(tool_specs("v5"), V6_SPEC_EDITS)}  # edited() copies
+    check = specs["check_contracts"]["parameters"]
+    del check["properties"]["recheck_no_match_of"]
+    check["properties"]["condition"] = {
+        "type": "integer", "description": "Which condition of the question this check is for: 1, 2, ... Most questions "
+                                          "have one. Each number can be used once"}
+    check["required"] = ["criterion", "query", "condition"]
+    final = specs["final_answer_from_checks"]["parameters"]
+    del final["properties"]["conditions"]
+    final["properties"]["check_ids"] = {
+        "type": "array", "items": {"type": "string"},
+        "description": "One check_id per condition of the question. The answer is the contracts for which every one of "
+                       "these checks said yes. Example: [\"K1\", \"K2\"]"}
+    final["required"] = ["kind", "check_ids"]
+    return list(specs.values())
 
 
 def tool_specs(version: str) -> list[dict]:
     """The tools a version offers; v1 and v2 keep exactly their original four, so they can be rerun unchanged, and v3
     keeps its specs with their examples."""
+    if version == "v6":
+        return _v6_specs()
     if version == "v5":
         return edited(tool_specs("v4"), V5_SPEC_EDITS)
     if version == "v4":
@@ -227,9 +270,11 @@ def cost_ceiling_usd(model: str, max_steps: int = MAX_STEPS, version: str = AGEN
     input_tokens = sum(base + k * per_turn for k in range(max_steps))
     output_tokens = max_steps * CEILING_OUTPUT_PER_TURN
     if version in CHECK_VERSIONS:
-        per_contract = (len(checks.SYSTEM) + checks.SETTINGS[version].top_k * (MAX_CHARS + 30) + 300) // 4
+        settings = checks.SETTINGS[version]
+        check_system = checks.CHECK_PROMPTS[settings.check_version][0]
+        per_contract = (len(check_system) + settings.top_k * (MAX_CHARS + 30) + 300) // 4
         input_tokens += checks.MAX_CHECKS * n_contracts * per_contract
-        output_tokens += checks.MAX_CHECKS * n_contracts * checks.OUTPUT_TOKENS_EST
+        output_tokens += checks.MAX_CHECKS * n_contracts * settings.output_tokens_est
     return cost_usd({"model": model, "input_tokens": input_tokens, "output_tokens": output_tokens,
                      "thinking_tokens": 0})
 
@@ -275,7 +320,9 @@ def answer(question: str, client: ModelClient, tools: Tools, version: str = AGEN
         for i, call in enumerate(turn.calls):
             if call.name == "final_answer_from_checks" and uses_checks:
                 try:
-                    built = tools.answer_from_checks(**call.args)
+                    built = (tools.answer_from_check_ids(**call.args)
+                             if checks.SETTINGS[version].one_check_per_condition
+                             else tools.answer_from_checks(**call.args))
                 except TypeError as e:
                     built = {"error": f"bad arguments: {e}"}
                 if "error" in built:

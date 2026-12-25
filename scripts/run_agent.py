@@ -39,9 +39,9 @@ def main() -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--version", default=agent.AGENT_VERSION, choices=sorted(agent.SYSTEM_PROMPTS))
     parser.add_argument("--check-batch", type=int, default=checks.DEFAULT_BATCH,
-                        help="contracts per check_contracts model call (v3, v4)")
+                        help="contracts per check_contracts model call (from v3)")
     parser.add_argument("--check-workers", type=int, default=checks.DEFAULT_WORKERS,
-                        help="check_contracts model calls in parallel (v3, v4); --sleep applies per worker")
+                        help="check_contracts model calls in parallel (from v3); --sleep applies per worker")
     parser.add_argument("--limit", type=int, help="only the first N questions not yet done")
     parser.add_argument("--qids", nargs="+", help="only these questions")
     parser.add_argument("--smoke", type=Path, nargs="?", const=SMOKE, help="only the smoke set's questions, as run 0")
