@@ -72,6 +72,12 @@ def test_a_logging_error_never_stops_a_run(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().err.count("not counted") == 2
 
 
+def test_an_unreadable_log_doesnt_stop_a_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(usage_log, "LOG_PATH", tmp_path)  # a directory
+    assert usage_log.before_run(MODEL, 1).startswith("API calls left today: unknown")
+    usage_log.record(MODEL)
+
+
 @pytest.mark.parametrize("details", [None, "text", [], {}, {"error": "x"}, {"error": {"details": [None, {}]}},
                                      {"error": {"details": [{"violations": [None, {}]}]}}])
 def test_an_unexpected_error_body_is_still_logged(usage_log_path, details):

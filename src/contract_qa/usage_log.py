@@ -134,7 +134,10 @@ def before_run(model: str, expected: int, at_most: int | None = None, now: datet
     """What a run script prints before it starts: the calls left today, and a warning if the expected calls don't fit.
     at_most: the worst case, if it differs; not fitting that is only a note."""
     now = now or datetime.now(UTC)
-    entries = read_log()
+    try:
+        entries = read_log()
+    except OSError as e:  # the log must not stop a run, and no count is better than a wrong one
+        return f"API calls left today: unknown, {LOG_PATH} can't be read ({type(e).__name__}: {e})"
     u = usage_today(model, now, entries)
     reset = f"{next_reset(now):%a %H:%M} Vienna time"
     if u.left is None:
