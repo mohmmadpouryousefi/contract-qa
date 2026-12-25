@@ -508,6 +508,72 @@ Share of (category, gold contract) pairs whose labelled clause is in a contract'
   - v3 and v4 retrieve with `ts_rank` and 5 chunks; v5 with `bm25` and 8.
   - v4 and v5 verdicts never share a cache key, even with the same run, question, criterion and query.
 
+## v5 dev smoke run 0, 10 questions, 5 contracts per check call (2026-12-25)
+
+**Settings:** the same as v4-b5 (`--check-batch 5 --check-workers 2 --sleep 6`). The records are in
+`data/runs/agent__gemini-3.5-flash-lite__v5-b5/`.
+
+**Run:** 166 API calls and **$0.371**, with no errors. The estimate was about 145 requests and $0.35–0.40; the extra
+calls are C08's third check.
+
+| Question | Type | v5-b5 | Calls | Cost | v4-b5 | Baseline v1 |
+|---|---|---|---|---|---|---|
+| A01 Anti-Assignment | A | F1 0.97, cites 66/70 | 22 | $0.058 | F1 0.94 | F1 0.97 |
+| A08 Exclusivity | A | F1 0.60, cites 10/23 | 29 | $0.075 | F1 0.67 | F1 0.76 |
+| A14 Non-Compete | A | F1 0.69, cites 13/26 | 24 | $0.049 | F1 0.64 | F1 0.78 |
+| C03 NY law + Change of Control | C-set | F1 0.62, cites 4/11 | 9 | $0.023 | F1 0.57 | F1 0.83 |
+| C08 count IP Ownership | C-count | off by +12, cites 17/37 | 44 | $0.101 | off by −7 | off by −1 |
+| B04 | B-yes_no | correct | 15 | $0.026 | correct | cannot attempt |
+| B09 | B-Governing Law | correct | 4 | $0.005 | correct | cannot attempt |
+| B17 | B-Renewal Term | correct | 4 | $0.006 | correct | cannot attempt |
+| D03 | D-Renewal Term | correct (not found) | 6 | $0.009 | correct | cannot attempt |
+| D07 | D-Expiration Date | wrong ("perpetual") | 9 | $0.018 | wrong | cannot attempt |
+
+- **Per type:**
+  - A: mean F1 0.75 on the 3 smoke A questions, the same as v4-b5 (0.75); the baseline is 0.84. Recall went from
+    0.71 to 0.73. Citation precision went from 0.71 to 0.75.
+  - C-set: 0.62 against 0.57.
+  - C-count: worse.
+  - B and D: unchanged.
+  - 0 fabricated citations.
+- **Search misses fell on every first check** (`scripts/diagnose_checks.py`, both runs diagnosed the same way):
+
+| Check | Gold | v4-b5 search + reading misses | v5-b5 search + reading misses | v5-b5 judge yes / correct |
+|---|---|---|---|---|
+| A01 K1 | 73 | 5 + 2 | 1 + 3 | 70 / 69 |
+| A08 K1 | 34 | 11 + 2 | 9 + 5 | 28 / 20 |
+| A14 K1 | 23 | 8 + 1 | 4 + 2 | 26 / 17 |
+| C08 K1 | 25 | 8 + 2 | 4 + 0 | 32 / 21 |
+| C03 (change of control, on the NY contracts) | 5 | 1 + 0 (K1) | 0 + 0 | 11 / 5 |
+
+  Search misses went from 33 to 18 over these checks, which is what the search measurement predicted. Reading misses
+  went up a little (7 to 10). With 8 passages the judge also says yes more often to contracts outside the gold: C08
+  K1 precision is 0.66 against 0.83, and A14 K1 0.65 against 0.67.
+  - The v4 A01 row here is the b5 run, 5 + 2. The v4-b5 section above quotes the batch-1 run, 2 + 3.
+- **A08 and C08 got worse because of how the model combined its checks, not because of search:**
+  - **A08:** the model re-checked K1's 28 yes contracts with a second query (K2), then answered with K2 alone. The
+    second judging dropped 5 of the 28 contracts: 3 gold contracts and 2 that were not in the gold. Answering with
+    K1 would have given about the same F1 as v4. Narrowing a set by judging it again can only lose recall.
+  - **C08:** three checks. The answer counted the union of K1 (32 yes) and K3 (24 yes), 37 contracts against 25 in
+    the gold. K1 alone would have been off by +7, and K3 alone by −1. For a count, a union adds every false
+    positive of both checks.
+- **The A08 and A14 recheck still does nothing useful.** On A14 the recheck again covered only the 3 no_match
+  contracts, and none was gold. The open item from v4 still stands: the model has no way to re-judge the "no"
+  contracts with a new query.
+- **Cost:** +35% ($0.371 against $0.274). Cost per check is about 1.3–1.5× v4's. The rest of the increase is C08's
+  third check.
+- **Caveat:** each question was run once. v4 at batch 1 and batch 5 differed by 0.01 on A01, but run-to-run variance
+  on the other questions is unmeasured. A difference of a few points on one question is not evidence for either
+  version.
+- **What this points to:**
+  - BM25 with 8 chunks does what it was meant to do: the clause reaches the judge more often. It does not yet
+    move the final answers, because of the judge's false positives and the model's ways of combining checks.
+  - Before 3 full dev runs, the cheaper fixes are in how answers are built from checks. These are design choices,
+    each needing a new version:
+    - one check per criterion, unless the question has two conditions;
+    - no union across checks of the same criterion for a count;
+    - a recheck that re-judges "no" contracts.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the
