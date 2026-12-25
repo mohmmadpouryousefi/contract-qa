@@ -399,6 +399,51 @@ forgotten (v2's A01 diagnosis: the search reached 73 contracts and the model rea
   is the same within one replay of one question. This is a small sample, so step 6's runs keep `check_batch` in the
   record and the directory name (`v4-b5`) to compare against.
 
+## v4 dev smoke run 0, 10 questions, 5 contracts per check call (2026-12-25)
+
+Settings: `--check-batch 5 --check-workers 2 --sleep 6`, `data/runs/agent__gemini-3.5-flash-lite__v4-b5/`. The run
+made 144 API calls, cost **$0.274** and had no errors. The baseline column is its dev run 1 on the same questions;
+it can't attempt B and D.
+
+| Question | Type | v4-b5 | Calls | Cost | Baseline v1 | v2 (run 0) |
+|---|---|---|---|---|---|---|
+| A01 Anti-Assignment | A | F1 0.94, cites 64/67 | 22 | $0.044 | F1 0.97 | F1 0.05 |
+| A08 Exclusivity | A | F1 0.67, cites 10/29 | 24 | $0.044 | F1 0.76 | – |
+| A14 Non-Compete | A | F1 0.64, cites 9/21 | 24 | $0.037 | F1 0.78 | – |
+| C03 NY law + Change of Control | C-set | F1 0.57, cites 4/9 | 19 | $0.058 | F1 0.83 | – |
+| C08 count IP Ownership | C-count | off by −7, cites 12/18 | 23 | $0.039 | off by −1 | – |
+| B04 | B-yes_no | correct | 12 | $0.022 | cannot attempt | – |
+| B09 | B-Governing Law | correct | 4 | $0.005 | cannot attempt | correct |
+| B17 | B-Renewal Term | correct | 4 | $0.005 | cannot attempt | correct |
+| D03 | D-Renewal Term | correct (not found) | 5 | $0.007 | cannot attempt | – |
+| D07 | D-Expiration Date | wrong ("perpetual") | 7 | $0.013 | cannot attempt | – |
+
+- **The cross-contract questions:** v4 is behind the baseline on 4 of 5. The mean A F1 over the 3 smoke A
+  questions is 0.75 for v4 and 0.84 for the baseline. 0 fabricated citations.
+- **Search, not reading, is the problem** (`scripts/diagnose_checks.py`):
+
+| Check | Missed gold | Search misses (clause never shown) | Reading misses (shown, judged no) |
+|---|---|---|---|
+| A08 K1 | 13 of 34 | 11 | 2 |
+| A14 K1 | 9 of 23 | 8 | 1 |
+| C08 K1 | 10 of 25 | 8 | 2 |
+| A01 K1 | 5 of 73 | 2 (at batch 1) | 3 |
+
+  The judge rarely misreads a clause it is shown. The top-5 chunks for one keyword query often don't contain it.
+- **The second checks did nothing.** On A08 and A14 the model ran a second check with other words, but
+  `recheck_no_match_of` only covers contracts with no matching chunk, and there were 0 and 4 of them. The answer
+  used K1 alone. The gap is contracts judged "no" from the wrong chunks: the tool gives the model no way to look at
+  them again.
+- **C03.** The model took the New York contracts from `query_contracts` and checked only those (20 contracts) for
+  change of control. Of those, 9 were yes and 4 correct.
+- **D07 (possible label or gold-rule issue, logged and not changed).** The MediWound supply agreement "shall
+  continue in force until terminated in accordance with the provisions of Section 10". v4 answered "perpetual" and
+  cited it. The gold is not_found because CUAD labels no expiration clause. Worth checking against the
+  expiration-date rules in `notes/gold.md` before the freeze.
+- **What this points to: step 7.** Before any new agent version, measure better retrieval for free with
+  `eval_search.py`: several queries per criterion, phrases, a larger top k, then vector search. Then change the
+  recheck so the model can re-judge the "no" contracts with a new query, not only the no_match ones.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

@@ -34,7 +34,7 @@ def main() -> None:
     corpus = q["corpus"]
     ids = set(json.loads(SPLIT.read_text(encoding="utf-8"))[corpus])
     contracts = {c.doc_id: c for c in cuad.load_contracts() if c.doc_id in ids}
-    gold = set(q["gold"]["doc_ids"])
+    gold = set(q["gold"].get("doc_ids") or q["meta"]["members"])  # C-count: the counted members
     with db.reader_conn(corpus) as conn:
         chunk_text = dict(conn.execute("SELECT chunk_id, text FROM chunks").fetchall())
 
