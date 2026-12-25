@@ -15,17 +15,18 @@ resumed.
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 
 from contract_extractor.pricing import cost_usd
 from google.genai import types
 from pydantic import BaseModel, ValidationError
 
-TOP_K = 5             # chunks per contract shown to the model
+TOP_K = 5             # chunks per contract shown to the model (v3, v4; see SETTINGS)
 DEFAULT_BATCH = 1     # contracts per model call
 DEFAULT_WORKERS = 8   # model calls in parallel (threads); changes no verdict
 MAX_CHECKS = 4        # check_contracts calls per question (2 conditions, each with one recheck)
-CHECK_VERSION = "c1"  # the check prompt; part of the cache key
+CHECK_VERSION = "c1"  # the check prompt and retrieval of v3 and v4; part of the cache key (see SETTINGS)
 OUTPUT_TOKENS_EST = 150  # per contract, for the cost ceiling only
 
 SYSTEM = """You decide whether contracts meet one criterion, from passages of each contract found by a keyword
@@ -59,6 +60,24 @@ def schema_for(labels: list[str]) -> dict:
     contract = {**item["properties"]["contract"], "enum": list(labels)}
     return {**SCHEMA, "properties": {"verdicts": {**SCHEMA["properties"]["verdicts"], "items": {
         **item, "properties": {**item["properties"], "contract": contract}}}}}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """How check_contracts retrieves and which cache namespace its verdicts use, per agent version."""
+    ranking: str        # Tools.ranked_chunks: "ts_rank" or "bm25"
+    top_k: int          # chunks per contract shown to the judge
+    check_version: str  # part of every verdict's cache key: a retrieval or check-prompt change gets a new one
+
+
+# v5 changes only the retrieval (BM25, 8 chunks); the check prompt is the same, the check version is new, so v4 and
+# v5 verdicts never share a cache key.
+SETTINGS = {
+    "v3": Settings("ts_rank", TOP_K, CHECK_VERSION),
+    "v4": Settings("ts_rank", TOP_K, CHECK_VERSION),
+    "v5": Settings("bm25", 8, "c2"),
+}
+DEFAULT_SETTINGS = SETTINGS["v4"]
 
 
 class Verdict(BaseModel):
@@ -99,8 +118,8 @@ class Checker:
                     entry = json.loads(line)
                     self.cache[entry["key"]] = entry["verdict"]
 
-    def key(self, qid, criterion: str, query: str, doc_id: str) -> str:
-        return json.dumps([self.run, qid, CHECK_VERSION, self.client.model, self.batch, criterion, query, doc_id])
+    def key(self, qid, criterion: str, query: str, doc_id: str, check_version: str = CHECK_VERSION) -> str:
+        return json.dumps([self.run, qid, check_version, self.client.model, self.batch, criterion, query, doc_id])
 
     def _store(self, key: str, verdict: dict) -> None:
         self.cache[key] = verdict
@@ -146,7 +165,8 @@ class Checker:
                            "usage": share, "calls": 1 / len(labels)}
         return out
 
-    def judge(self, qid, criterion: str, query: str, chunks_by_doc: dict[str, list[dict]]) -> dict[str, dict]:
+    def judge(self, qid, criterion: str, query: str, chunks_by_doc: dict[str, list[dict]],
+              check_version: str = CHECK_VERSION) -> dict[str, dict]:
         """doc_id -> {meets (bool, or None if no verdict), quote, error, usage, calls, cached}. usage and calls are
         this contract's share of its model call.
 
@@ -156,7 +176,7 @@ class Checker:
         resumed question pays only for what is missing."""
         out, todo = {}, []
         for doc_id in chunks_by_doc:
-            k = self.key(qid, criterion, query, doc_id)
+            k = self.key(qid, criterion, query, doc_id, check_version)
             if k in self.cache:
                 out[doc_id] = {**self.cache[k], "cached": True}
             else:
@@ -180,7 +200,7 @@ class Checker:
                                 f.cancel()
                         continue
                     for doc_id, verdict in self._verdicts(futures[future], response, usage).items():
-                        self._store(self.key(qid, criterion, query, doc_id), verdict)
+                        self._store(self.key(qid, criterion, query, doc_id, check_version), verdict)
                         out[doc_id] = {**verdict, "cached": False}
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)

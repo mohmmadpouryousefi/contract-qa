@@ -28,7 +28,10 @@ from contract_qa.tools import CHECK_SPEC, FINAL_FROM_CHECKS_SPEC, TOOL_SPECS, To
 # v4: v3 with every example that matched a question template (or named a dev contract a question asks about)
 # replaced by topics CUAD doesn't label (arbitration, force majeure); v3's run 0 showed the model copying the example
 # query. Checks run in parallel (checks.DEFAULT_WORKERS), which changes no verdict.
-AGENT_VERSION = "v4"
+# v5: v4 with check_contracts' retrieval changed only: chunks ranked by BM25, 8 per contract instead of 5
+# (checks.SETTINGS; new check version, so no verdict cache is shared with v4). Prompts, search_clauses and the
+# examples are v4's; the check_contracts description states the new number of passages.
+AGENT_VERSION = "v5"
 MAX_STEPS = 15            # model turns per question
 MAX_INVALID_FINALS = 2    # invalid final answers tolerated (each is sent back with the error)
 MAX_QUOTE_RETRIES = 1     # final answers sent back because a quote isn't in its contract; then accepted as given
@@ -104,7 +107,7 @@ FINAL_ANSWER_SPEC = {
     "description": "Give the final structured answer with its citations. Call it once, at the end.",
     "parameters": FinalAnswer.model_json_schema(),
 }
-CHECK_VERSIONS = {"v3", "v4"}  # versions with check_contracts
+CHECK_VERSIONS = {"v3", "v4", "v5"}  # versions with check_contracts (their retrieval: checks.SETTINGS)
 
 
 def edited(value, edits: list[tuple[str, str]]):
@@ -154,11 +157,16 @@ V4_SPEC_EDITS = [
     ("; a notice period is always false", "; always false for the period of notice before termination"),
 ]
 SYSTEM_PROMPTS["v4"] = edited(SYSTEM_PROMPTS["v3"], V4_PROMPT_EDITS)
+SYSTEM_PROMPTS["v5"] = SYSTEM_PROMPTS["v4"]  # the prompt states no number of passages
+V5_TOP_K = checks.SETTINGS["v5"].top_k
+V5_SPEC_EDITS = [(f"code takes the {checks.TOP_K} passages that best", f"code takes the {V5_TOP_K} passages that best")]
 
 
 def tool_specs(version: str) -> list[dict]:
     """The tools a version offers; v1 and v2 keep exactly their original four, so they can be rerun unchanged, and v3
     keeps its specs with their examples."""
+    if version == "v5":
+        return edited(tool_specs("v4"), V5_SPEC_EDITS)
     if version == "v4":
         return edited(tool_specs("v3"), V4_SPEC_EDITS)
     if version in CHECK_VERSIONS:
@@ -205,8 +213,8 @@ def cost_ceiling_usd(model: str, max_steps: int = MAX_STEPS, version: str = AGEN
                      n_contracts: int = 100) -> float | None:
     """Worst-case cost of one question: max_steps turns, each adding MAX_CALLS_PER_TURN results of the maximum
     size, the whole history sent every turn (about 4 characters per token; output per turn as assumed above). With
-    check_contracts, plus MAX_CHECKS checks over n_contracts contracts, each showing TOP_K chunks of the maximum
-    size (the batch size changes the number of calls, not the tokens)."""
+    check_contracts, plus MAX_CHECKS checks over n_contracts contracts, each showing the version's top_k chunks
+    (checks.SETTINGS) of the maximum size (the batch size changes the number of calls, not the tokens)."""
     import json
 
     from contract_qa.chunks import MAX_CHARS
@@ -219,7 +227,7 @@ def cost_ceiling_usd(model: str, max_steps: int = MAX_STEPS, version: str = AGEN
     input_tokens = sum(base + k * per_turn for k in range(max_steps))
     output_tokens = max_steps * CEILING_OUTPUT_PER_TURN
     if version in CHECK_VERSIONS:
-        per_contract = (len(checks.SYSTEM) + checks.TOP_K * (MAX_CHARS + 30) + 300) // 4
+        per_contract = (len(checks.SYSTEM) + checks.SETTINGS[version].top_k * (MAX_CHARS + 30) + 300) // 4
         input_tokens += checks.MAX_CHECKS * n_contracts * per_contract
         output_tokens += checks.MAX_CHECKS * n_contracts * checks.OUTPUT_TOKENS_EST
     return cost_usd({"model": model, "input_tokens": input_tokens, "output_tokens": output_tokens,
@@ -244,7 +252,7 @@ def answer(question: str, client: ModelClient, tools: Tools, version: str = AGEN
     out = {"status": "error", "final": None, "problem": None, "model": client.model, "agent_version": version}
     uses_checks = version in CHECK_VERSIONS
     if uses_checks:
-        tools.begin(qid)
+        tools.begin(qid, checks.SETTINGS[version])
 
     def finish(steps: int) -> dict:
         cost = cost_usd({"model": client.model, **usage})

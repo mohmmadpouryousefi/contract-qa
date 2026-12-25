@@ -16,7 +16,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from contract_qa import db
+from contract_qa import checks, db
 from contract_qa.checks import DEFAULT_WORKERS, Checker
 from contract_qa.gemini import DEFAULT_MODEL, GeminiClient
 from contract_qa.tools import Tools
@@ -70,10 +70,11 @@ def main() -> None:
     with db.reader_conn(corpus) as conn:
         tools = Tools(conn, Checker(client, batch=args.batch, run=f"{rec['run']}-replay", cache_path=cache,
                                     workers=args.workers))
-        tools.begin(args.qid)
+        tools.begin(args.qid, checks.SETTINGS[rec["agent_version"]])  # the recorded version's retrieval
         scope = [v["doc_id"] for v in check["verdicts"]]
         shown = {v["doc_id"]: v["chunk_ids"] for v in judged}
-        chunks = tools.top_chunks(check["query"], scope)
+        settings = checks.SETTINGS[rec["agent_version"]]
+        chunks = tools.top_chunks(check["query"], scope, k=settings.top_k, ranking=settings.ranking)
         assert {d: [c["chunk_id"] for c in cs] for d, cs in chunks.items()} == shown, "retrieval changed"
         tools.check_contracts(check["criterion"], check["query"], doc_ids=scope)
         state = tools.end()

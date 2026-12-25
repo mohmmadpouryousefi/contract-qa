@@ -69,6 +69,7 @@ class LocalTools(Tools):
 
     def __init__(self, checker):
         super().__init__(None, checker)
+        self.retrievals = []  # (k, ranking) of every top_chunks call
 
     def corpus_doc_ids(self):
         return sorted(TEXTS)
@@ -76,7 +77,8 @@ class LocalTools(Tools):
     def contract_texts(self):
         return {d: normalize(t) for d, t in TEXTS.items()}  # normalized, as Tools.contract_texts
 
-    def top_chunks(self, query, doc_ids, k=checks.TOP_K):
+    def top_chunks(self, query, doc_ids, k=checks.TOP_K, ranking="ts_rank"):
+        self.retrievals.append((k, ranking))
         words = [w.lower() for w in re.findall(r"\w+", query)]
         out = {}
         for d in doc_ids:
@@ -286,7 +288,7 @@ def test_v4_prompt_and_tools_share_no_phrase_with_the_question_templates():
 
 
 def test_v4_is_v3_with_only_the_examples_changed():
-    assert agent.AGENT_VERSION == "v4" and "v4" in agent.CHECK_VERSIONS
+    assert {"v3", "v4", "v5"} <= agent.CHECK_VERSIONS
     assert [t["name"] for t in agent.tool_specs("v4")] == [t["name"] for t in agent.tool_specs("v3")]
     assert len(agent.SYSTEM_PROMPTS["v4"]) - len(agent.SYSTEM_PROMPTS["v3"]) < 0  # two examples shortened
     assert "New York" in json.dumps(agent.tool_specs("v3")) and "change of control" in agent.SYSTEM_PROMPTS["v3"]
@@ -327,3 +329,65 @@ def test_a_failed_call_saves_the_finished_verdicts_then_raises(tmp_path, workers
     t.begin("dev-A01")
     assert t.check_contracts("requires party", "party fees supplier term")["judged"] == 4
     assert len(resumed.calls) == 4 - len(saved)  # only what is missing is paid again
+
+
+# ---------- v5: BM25 and 8 chunks in check_contracts only ----------
+
+def test_bm25_ranks_a_rare_word_above_common_words():
+    from contract_qa import bm25
+    n, df = 1000, {"convenien": 5, "parti": 900, "agreement": 950}
+    rare = bm25.score({"convenien": 1}, dl=40, avgdl=40, df=df, n=n)
+    common = bm25.score({"parti": 4, "agreement": 3}, dl=40, avgdl=40, df=df, n=n)
+    assert rare > common > 0
+    assert bm25.idf(n, 5) > bm25.idf(n, 900) > 0
+    assert bm25.score({"parti": 2}, dl=20, avgdl=40, df=df, n=n) > bm25.score({"parti": 2}, dl=80, avgdl=40, df=df,
+                                                                                n=n)  # shorter chunk wins
+
+
+def run_version(version, checker):
+    client = ScriptedAgent([
+        turn(("check_contracts", {"criterion": "requires consent", "query": "consent"})),
+        turn(("final_answer_from_checks", {"kind": "contracts", "conditions": [["K1"]]})),
+    ])
+    t = LocalTools(checker)
+    record = agent.answer("Which contracts require consent to assign?", client, t, version=version, qid="dev-A01")
+    return t, record, client
+
+
+@pytest.mark.parametrize(("version", "k", "ranking"), [("v3", 5, "ts_rank"), ("v4", 5, "ts_rank"),
+                                                       ("v5", 8, "bm25")])
+def test_each_version_retrieves_with_its_own_ranking_and_chunk_count(version, k, ranking):
+    t, record, _ = run_version(version, Checker(Judge()))
+    assert t.retrievals == [(k, ranking)] and record["status"] == "ok"
+    spec = next(s for s in agent.tool_specs(version) if s["name"] == "check_contracts")["description"]
+    assert f"code takes the {k} passages" in spec
+
+
+def test_v5_changes_only_the_check_retrieval():
+    assert agent.AGENT_VERSION == "v5"
+    assert agent.SYSTEM_PROMPTS["v5"] == agent.SYSTEM_PROMPTS["v4"]
+    v4, v5 = agent.tool_specs("v4"), agent.tool_specs("v5")
+    assert [s for s in v5 if s["name"] != "check_contracts"] == [s for s in v4 if s["name"] != "check_contracts"]
+    c4, c5 = (next(s for s in specs if s["name"] == "check_contracts") for specs in (v4, v5))
+    assert c5["parameters"] == c4["parameters"]
+    assert c5["description"] == c4["description"].replace("the 5 passages", "the 8 passages")
+    assert checks.SETTINGS["v4"] == checks.Settings("ts_rank", 5, "c1") == checks.SETTINGS["v3"]
+    assert checks.SETTINGS["v5"] == checks.Settings("bm25", 8, "c2")
+    assert phrases(model_facing_text("v5")) & TEMPLATE_PHRASES == set()
+    assert agent.cost_ceiling_usd("gemini-3.5-flash-lite", version="v5") > \
+        agent.cost_ceiling_usd("gemini-3.5-flash-lite", version="v4")
+
+
+def test_v4_and_v5_verdicts_never_share_a_cache_key(tmp_path):
+    cache = tmp_path / "checks.jsonl"
+    v4_judge, v5_judge = Judge(), Judge()
+    run_version("v4", Checker(v4_judge, cache_path=cache, run=0))
+    _, record, _ = run_version("v5", Checker(v5_judge, cache_path=cache, run=0))  # same run, qid, criterion, query
+    assert len(v4_judge.calls) == 2 and len(v5_judge.calls) == 2  # v5 found none of v4's verdicts
+    assert record["check_calls_cached"] == 0
+    keys = [json.loads(json.loads(line)["key"]) for line in cache.read_text().splitlines()]
+    assert len(keys) == 4 and len({json.dumps(k) for k in keys}) == 4
+    assert sorted({k[2] for k in keys}) == ["c1", "c2"]
+    again = Judge()
+    run_version("v5", Checker(again, cache_path=cache, run=0))
+    assert again.calls == []  # v5 resumes from its own verdicts

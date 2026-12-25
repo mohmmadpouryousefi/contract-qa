@@ -222,9 +222,11 @@ class Tools:
 
     # ---------- check_contracts (agent v3) ----------
 
-    def begin(self, qid) -> None:
-        """Start a question: check ids, verdicts and the checks' usage are kept per question."""
-        self.qstate = {"qid": qid, "checks": {}, "usage": dict(ZERO_USAGE), "calls": 0.0, "cached_calls": 0.0,
+    def begin(self, qid, settings: "checks.Settings" = checks.DEFAULT_SETTINGS) -> None:
+        """Start a question: check ids, verdicts and the checks' usage are kept per question; settings (the agent
+        version's retrieval and check version, checks.SETTINGS) apply to its checks."""
+        self.qstate = {"qid": qid, "settings": settings, "checks": {}, "usage": dict(ZERO_USAGE), "calls": 0.0,
+                       "cached_calls": 0.0,
                        "counted": set()}  # verdict cache keys already in this question's usage
 
     def end(self) -> dict:
@@ -232,6 +234,7 @@ class Tools:
         if state is None:
             return {"checks": {}, "usage": dict(ZERO_USAGE), "calls": 0.0, "cached_calls": 0.0}
         state.pop("counted", None)
+        state.pop("settings", None)
         return state
 
     def corpus_doc_ids(self) -> list[str]:
@@ -305,7 +308,7 @@ class Tools:
     def check_contracts(self, criterion: str, query: str, doc_ids: list[str] | None = None,
                         recheck_no_match_of: str | None = None) -> dict:
         """Judge every contract (or the given ones, or the no_match contracts of an earlier check) against the
-        criterion, from its TOP_K best chunks for the query. Returns a check_id and counts; the verdicts are kept
+        criterion, from its best chunks for the query (ranking and number from the question's settings). Returns a check_id and counts; the verdicts are kept
         for answer_from_checks and the record."""
         if self.checker is None or self.qstate is None:
             return {"error": "check_contracts is not available"}
@@ -327,8 +330,9 @@ class Tools:
             unknown = [d for d in doc_ids if key(d) not in by_key]
         else:
             scope = corpus
-        chunks = self.top_chunks(query, scope)
-        judged = self.checker.judge(state["qid"], criterion, query, chunks)
+        settings = state["settings"]
+        chunks = self.top_chunks(query, scope, k=settings.top_k, ranking=settings.ranking)
+        judged = self.checker.judge(state["qid"], criterion, query, chunks, check_version=settings.check_version)
         texts = self.contract_texts()
         verdicts = []
         for doc_id in scope:
@@ -336,7 +340,7 @@ class Tools:
                 verdicts.append({"doc_id": doc_id, "status": "no_match"})
                 continue
             v = judged[doc_id]
-            cache_key = self.checker.key(state["qid"], criterion, query, doc_id)
+            cache_key = self.checker.key(state["qid"], criterion, query, doc_id, settings.check_version)
             if cache_key not in state["counted"]:  # a check repeated within the question is paid once
                 state["counted"].add(cache_key)
                 for k in ZERO_USAGE:

@@ -482,6 +482,32 @@ Share of (category, gold contract) pairs whose labelled clause is in a contract'
 - **Together, BM25 and 8 chunks** move the agent queries from 72% (v4: ts_rank, top 5) to 88%. That is v5.
 - Still weak with BM25 at top 8 on the agent's queries: Non-Compete 74%, Exclusivity and IP Ownership 79–80%.
 
+## Agent v5 (2026-12-25, before any run)
+
+- **v4 with exactly two changes, both in `check_contracts`' retrieval:** chunks are ranked by BM25 (`bm25.py`), and
+  each contract shows 8 chunks instead of 5. `checks.SETTINGS` holds per version the ranking, the chunks per
+  contract, and the check version that goes into every verdict's cache key:
+  - v3 and v4: `ts_rank`, 5, `c1`. These are unchanged, so their caches and runs stay valid.
+  - v5: `bm25`, 8, `c2`.
+- **Unchanged:** the system prompt (`SYSTEM_PROMPTS["v5"]` is v4's; it states no number of passages), the check
+  prompt, `search_clauses`, and every other tool spec and example. The only text change is that the
+  `check_contracts` description says "the 8 passages" instead of "the 5 passages". A test checks that v5's specs
+  differ from v4's in that string only, and that v5 also passes the 3-word template test.
+- **Expected from search alone** (section above): on the agent's v4 queries, the clause reaches the judge for 88% of
+  gold contracts instead of 72%. Whether the judge then finds it in 8 passages is what the run measures.
+- **Cost.**
+  - A v5 check over the dev corpus is about 125–150k input tokens, measured on the v4-b5 smoke run's K1 queries.
+    v4's were 85–100k, so about 1.5×, or about $0.05–0.06 per check.
+  - The number of requests is unchanged at a given batch size: 20 per check at 5 contracts per call.
+  - `cost_ceiling_usd` now uses the version's chunk count: $1.89 per question for v5 against $1.78 for v4.
+  - **v5-b5 smoke set:** about 145 requests, as for v4-b5, and **about $0.35–0.40**. The worst case is 950
+    requests and $18.86.
+- **Tests:**
+  - BM25 ranks a rare-word chunk above common-word chunks, both in a unit test and on the dev database, where
+    the order is best first with ties by chunk order.
+  - v3 and v4 retrieve with `ts_rank` and 5 chunks; v5 with `bm25` and 8.
+  - v4 and v5 verdicts never share a cache key, even with the same run, question, criterion and query.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

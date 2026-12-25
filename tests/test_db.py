@@ -164,6 +164,37 @@ def test_top_chunks_per_contract(conn):
     assert tools.top_chunks("zzzqqq", corpus) == {} and tools.top_chunks("...", corpus) == {}
 
 
+def test_bm25_ranking_on_the_corpus(conn):
+    """v5's retrieval: statistics from this corpus, chunks best first by bm25.score, ties by chunk order; a rare query
+    word outranks common ones."""
+    from contract_qa import bm25
+    tools = Tools(conn)
+    corpus = tools.corpus_doc_ids()
+    ranked = tools.ranked_chunks("party agreement convenience", corpus, 8, "bm25")
+    stats = tools._bm25
+    assert stats["n"] == conn.execute("SELECT count(*) FROM chunks").fetchone()[0] and stats["avgdl"] > 10
+    assert stats["df"]["parti"] > 0.3 * stats["n"] and 0 < stats["df"]["conveni"] < 0.02 * stats["n"]
+    assert all(len(cs) <= 8 for cs in ranked.values())
+    with_word = 0
+    for doc_id, cs in ranked.items():
+        tfs = []
+        for c in cs:
+            tf = dict(conn.execute("SELECT lexeme, array_length(positions, 1) FROM chunks, unnest(tsv) "
+                                   "WHERE chunk_id = %s AND lexeme = ANY(%s)",
+                                   [c["chunk_id"], ["parti", "agreement", "conveni"]]).fetchall())
+            tfs.append((bm25.score(tf, stats["dl"][c["chunk_id"]], stats["avgdl"], stats["df"], stats["n"]),
+                        c["ord"], tf))
+        assert [(-sc, o) for sc, o, _ in tfs] == sorted((-sc, o) for sc, o, _ in tfs)  # best first, ties by ord
+        any_has = conn.execute("SELECT count(*) FROM chunks WHERE doc_id = %s AND tsv @@ 'conveni'::tsquery",
+                               [doc_id]).fetchone()[0]
+        if any_has:
+            with_word += 1
+            assert "conveni" in tfs[0][2], doc_id  # the rare word's chunk comes first
+    assert with_word > 10
+    v4 = tools.top_chunks("party agreement convenience", corpus[:5])
+    assert all(len(cs) <= 5 for cs in v4.values())  # the default is still v4's: ts_rank, 5
+
+
 def test_quote_check_catches_the_smoke_run_failures(conn):
     """Dev smoke run 0 (dev-A01): a quote shortened with '...', and a real quote under the wrong doc_id."""
     tools = Tools(conn)

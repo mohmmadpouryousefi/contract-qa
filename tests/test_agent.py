@@ -41,8 +41,8 @@ class StubTools:
     def verify_quotes(self, citations):
         return self.quote_problems.pop(0) if self.quote_problems else []
 
-    def begin(self, qid):
-        self.qid = qid
+    def begin(self, qid, settings=None):
+        self.qid, self.settings = qid, settings
 
     def end(self):
         zero = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cost_usd": 0.0, "wall_s": 0.0}
