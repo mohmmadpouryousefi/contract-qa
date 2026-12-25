@@ -82,3 +82,27 @@ is the plan's ("Systems compared", 1).
   `ABILITYINC_06_15_2020-EX-4.25-SERVICES AGREEMENT`, Post-Termination Services, labelled No. The contract says
   "Upon expiration or termination of this Agreement for any reason, Provider shall promptly: (a) Deliver to Recipient
   all documents, work product, and other materials ...", which reads as a post-termination obligation.
+
+## Known limit: the labels are broader than the questions (checked 2026-12-25)
+
+Some category labels cover more than the committed question wording asks. This limits every system scored against
+them, not only the baseline. The labels and the questions stay as they are: gold comes from the labels by script,
+and the wording follows CUAD's descriptions. The counts below are a keyword rule applied to the labelled clause text
+of the baseline's dev run 1 misses. They are diagnosis only; nothing uses them.
+
+- **Cap On Liability (dev-A02: 53 gold, baseline found 27, missed 26).**
+  - **The rule:** a contract counts as "exclusion only" if its labelled clauses mention excluded damage types
+    (consequential, incidental, indirect, special, punitive, exemplary, lost profits) and no amount or time limit
+    ($, amount, exceed, aggregate, limited to, fees paid, cap, maximum, or a period of days, months or years tied to
+    a claim). "Not limited to" and "to the maximum extent" are not counted as limits.
+  - **Result:** **20 of the 26 misses** and **22 of the 53 gold contracts** are exclusion only. A stricter first
+    version of the rule, which still counted "not limited to" and "maximum extent" as limits, gives 17 and 18.
+  - **Why it matters:** the question asks for "a cap or time limit on a party's liability ... such as a maximum
+    amount of recovery or a time limit ... to bring claims". A model that reads that strictly says no to a clause
+    that only excludes consequential damages.
+- **Revenue/Profit Sharing (dev-A10: 27 gold, baseline found 13, missed 14).**
+  - **13 of the 14 misses** have labelled clauses that mention royalties, commissions or percentages. The question
+    says "share revenue or profit", and a model may not read a royalty or a sales commission as revenue sharing.
+  - The 14th is a one-time share bonus (SLINGERBAG consulting agreement).
+- **Consequence:** recall on these categories has a ceiling below 1 for any system that follows the question's
+  wording. Compare systems on the same questions, as the protocol does, rather than against 1.0.
