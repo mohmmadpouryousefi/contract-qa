@@ -106,3 +106,35 @@ of the baseline's dev run 1 misses. They are diagnosis only; nothing uses them.
   - The 14th is a one-time share bonus (SLINGERBAG consulting agreement).
 - **Consequence:** recall on these categories has a ceiling below 1 for any system that follows the question's
   wording. Compare systems on the same questions, as the protocol does, rather than against 1.0.
+
+# The fields-only baseline (2026-12-25, no API calls)
+
+Plan, "Systems compared", 2: what the extracted fields alone can answer. Code: `src/contract_qa/fields_only.py`,
+`scripts/run_fields_only.py`; records in `data/runs/fields_only__v1/dev_run1.jsonl`.
+
+- **How it answers.** Each question is a fixed SQL query on the `fields` table, which holds the extractor's v2 run 1
+  output with its known errors. No model, no clause search. It is deterministic, so there is one run.
+- **What it can attempt.** Only questions whose every category has a field: Governing Law, Expiration Date and
+  Termination For Convenience. That is **22 of the 73 dev questions**. The other 51 are `cannot_attempt`, not scored 0.
+- **Advantages to keep in mind:**
+  - It reads the question's template fields and is given the contract of a single-contract question, so finding the
+    contract is not measured. The agent has to find it from the text.
+  - **Dev flatters it.** The extractor's prompt was tuned on 20 contracts that are all in the dev corpus (its own F1 was
+    0.93 there and 0.83 on test).
+- **Rules:** a field without a value is "not found" for one contract and not a member of a set. A "no" cites nothing.
+  Review flags are not used, because this baseline can't check a flagged value against the text.
+- **Cost:** $0 per question. The extraction behind it is a one-time pass of 100 calls, about $0.50 for the dev corpus.
+
+| Dev, run 1 | Attempted | Result |
+|---|---|---|
+| A (only A05, Termination For Convenience) | 1 of 15 | F1 0.87 (P 0.78, R 0.97), 38 of 50 citations correct; long-context baseline 0.81 |
+| B yes/no (only B05) | 1 of 8 | correct |
+| B Governing Law | 8 of 8 | 8 correct |
+| B Expiration Date | 8 of 8 | 5 correct, 3 not found (B33, B34, B36) |
+| B Renewal Term, Notice Period | 0 of 16 | no field |
+| C sets and counts | 0 of 10 | no field for the second condition or the counted category |
+| D Governing Law, Expiration Date | 4 of 4 | 4 correct |
+
+- **All 3 wrong answers are contracts CUAD labels "perpetual"** where the extractor gave no expiration date.
+- **What it says about the agent:** for a fact that has a field, a SQL query is right most of the time and costs nothing
+  per question. The A comparison rests on one question, so it says nothing about A in general.

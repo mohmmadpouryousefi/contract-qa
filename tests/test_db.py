@@ -230,3 +230,12 @@ def test_tools(conn):
     assert "error" in tools.get_clause(doc_id=hit["doc_id"], ord=10_000)
     only = tools.search_clauses("governed laws", doc_ids=[hit["doc_id"]])["results"]
     assert only and {x["doc_id"] for x in only} == {hit["doc_id"]}
+
+
+def test_the_committed_fields_only_records_match_the_database(conn):
+    from contract_qa import fields_only
+    questions = [json.loads(x) for x in Path("data/questions/dev_v1.jsonl").read_text(encoding="utf-8").splitlines()]
+    path = Path(f"data/runs/fields_only__{fields_only.VERSION}/dev_run1.jsonl")
+    saved = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    now = [fields_only.record(conn, q, 1) for q in questions]
+    assert [(r["qid"], r["status"], r["final"]) for r in now] == [(r["qid"], r["status"], r["final"]) for r in saved]
