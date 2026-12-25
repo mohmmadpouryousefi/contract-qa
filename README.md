@@ -99,6 +99,9 @@ contract about 4–15.
 uv run contract-qa "Which law governs the agency agreement between MICOA and Stratton, Cheeseman & Walsh?"
 ```
 
+Every request is counted in a local log. `uv run scripts/quota.py` shows today's calls, how many are left of the free
+tier's 500 per day, and the next reset. For another limit, set `GEMINI_DAILY_LIMITS=gemini-3.5-flash-lite=1000` in `.env`.
+
 The runs and their scores:
 
 ```bash

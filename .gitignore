@@ -11,6 +11,9 @@ wheels/
 .env
 data/raw/
 
+# Local count of API calls (scripts/quota.py)
+data/usage_log.jsonl
+
 # Claude Code project notes (local only, as in the extractor)
 CLAUDE.md
 

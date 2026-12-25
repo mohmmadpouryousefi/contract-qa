@@ -66,7 +66,8 @@ def test_run_agent_stops_at_the_limit_and_resumes_with_a_higher_one(models, monk
     monkeypatch.setattr(ra.db, "reader_conn", lambda corpus: nullcontext())
     monkeypatch.setattr(ra, "Tools", lambda conn, checker=None: LocalTools(checker))
     questions = tmp_path / "q.jsonl"
-    questions.write_text("".join(json.dumps({"qid": f"dev-A0{i}", "corpus": "dev", "text": "Which?"}) + "\n"
+    questions.write_text("".join(json.dumps({"qid": f"dev-A0{i}", "corpus": "dev", "type": "A", "categories": ["X"],
+                                             "text": "Which?"}) + "\n"
                                  for i in (1, 2)))
     args = ["--questions", str(questions), "--run", "1", "--check-batch", "1", "--check-workers", "1", "--yes"]
     out = tmp_path / f"data/runs/agent__{gemini.DEFAULT_MODEL}__v6"

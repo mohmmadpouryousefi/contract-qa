@@ -17,6 +17,9 @@ sent to the model.
 The total includes what the run's files already cost (contract_qa.budget). When a run stops inside a question, the cost
 of that question's own turns goes to {corpus}_run{n}_unsaved.jsonl, because it is in no record.
 
+Before it starts (and in the dry run) it prints the API calls left today by the local count (scripts/quota.py), and warns
+if the expected calls don't fit. The expected number is an estimate from the v4 and v5 smoke runs, not a limit.
+
 Dev only until protocol step 4: the corpus comes from the question file, and a test file is refused without
 --i-have-committed-the-decision-criteria.
 """
@@ -27,7 +30,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from contract_qa import agent, checks, db
+from contract_qa import agent, checks, db, usage_log
 from contract_qa.budget import Budget, agent_run_cost
 from contract_qa.checks import Checker
 from contract_qa.gemini import DEFAULT_MODEL, GeminiClient
@@ -35,6 +38,19 @@ from contract_qa.questions import VERSION
 from contract_qa.tools import Tools
 
 SMOKE = Path("data/questions/smoke_dev_v1.json")
+N_CONTRACTS = 100  # per corpus
+# Model turns per question, for the estimate only: the means of v4-b5 and v5-b5 smoke run 0 were 4.1 (cross-contract)
+# and 7.0 (one contract); v1 and v2, without checks, took 7 and 10 on A01.
+TURNS_EST = {"checks": 5, "no_checks": 10, "one_contract": 7}
+
+
+def expected_calls(question: dict, version: str, batch: int) -> int:
+    """About how many API calls a question takes: its turns and, across contracts, one check per condition."""
+    if question["type"] not in ("A", "C"):
+        return TURNS_EST["one_contract"]
+    if version not in agent.CHECK_VERSIONS:
+        return TURNS_EST["no_checks"]
+    return TURNS_EST["checks"] + len(question["categories"]) * -(-N_CONTRACTS // batch)
 
 
 def main() -> None:
@@ -87,12 +103,19 @@ def main() -> None:
     if args.limit is not None:
         todo = todo[:args.limit]
     ceiling = agent.cost_ceiling_usd(args.model, version=args.version)
-    max_calls = agent.MAX_STEPS + agent.max_check_calls(100, args.version, args.check_batch)
+    max_calls = agent.MAX_STEPS + agent.max_check_calls(N_CONTRACTS, args.version, args.check_batch)
     print(f"{out}: {len(done)} done, {len(todo)} to run ({corpus} corpus, {args.model}, agent "
           f"{tag}); at most {len(todo) * max_calls} API calls"
           + (f", worst case ${len(todo) * ceiling:.2f} (${ceiling:.2f} per question)" if ceiling else ""))
     print(f"spent so far ${budget.spent:.4f}; "
           + (f"stops at ${budget.limit:.2f}" if budget.limit else "no cost limit (--max-cost)"))
+    if todo:
+        expected = sum(expected_calls(q, args.version, args.check_batch) for q in todo)
+        print(f"expected: about {expected} API calls")
+        try:
+            print(usage_log.before_run(args.model, expected, at_most=len(todo) * max_calls))
+        except ValueError as e:
+            parser.error(str(e))
     if not todo or not args.yes:
         if todo:
             print("Not started: pass --yes to run.")

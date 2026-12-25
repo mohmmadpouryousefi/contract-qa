@@ -8,6 +8,7 @@
 - 429 and 5xx are retried with waits, as in the extractor's run_extraction.py; so are dropped connections and
   timeouts (the transport's network, timeout and protocol errors), which once stopped a run at its 56th call.
 - With a Budget, every request is checked against the run's cost limit first and its cost is counted after.
+- Every request attempt, retries included, is one line in the local call log (usage_log), for the daily quota.
 """
 
 import copy
@@ -22,6 +23,7 @@ try:  # google-genai's transport: the httpx2 fork here, httpx elsewhere
 except ImportError:  # pragma: no cover
     import httpx as _http
 
+from contract_qa import usage_log
 from contract_qa.agent import ToolCall, Turn
 from contract_qa.budget import Budget
 
@@ -104,12 +106,22 @@ class GeminiClient:
         self.model, self.sleep, self.budget = model, sleep, budget
         self.client = genai.Client(api_key=key)
 
+    def _request(self, contents, config) -> types.GenerateContentResponse:
+        """One request attempt (the SDK itself doesn't retry by default), logged whatever its outcome."""
+        try:
+            response = self.client.models.generate_content(model=self.model, contents=contents, config=config)
+        except BaseException as e:  # also Ctrl-C while waiting: the request was sent
+            usage_log.record(self.model, e)
+            raise
+        usage_log.record(self.model)
+        return response
+
     def generate(self, contents, config) -> types.GenerateContentResponse:
         if self.budget:
             self.budget.check()
         for attempt in range(len(RETRY_WAITS) + 1):
             try:
-                response = self.client.models.generate_content(model=self.model, contents=contents, config=config)
+                response = self._request(contents, config)
                 if self.budget:
                     self.budget.add(response.usage_metadata)
                 if self.sleep:

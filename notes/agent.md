@@ -813,6 +813,17 @@ so a run stops at the first request after its total reached it, with exit code 1
 - **It can pass the limit** by the requests already running, one per check worker.
 - **Not counted:** the turns of a question whose process was killed instead of stopping by itself.
 
+### Daily call counter
+
+`GeminiClient` writes one line per request attempt, retries included, to `data/usage_log.jsonl` (`usage_log.py`; not
+committed). `scripts/quota.py` reads it, and `run_agent.py` and `run_baseline.py` print the calls left before they start.
+
+- **The count is local.** It starts with the first call after this change, and it doesn't see other copies of the repo or
+  other tools on the same API key. Failed attempts count too. If the API reports a daily quota error, 0 calls are left.
+- **Expected calls of an agent run** are an estimate from the v4-b5 and v5-b5 smoke runs: 7 for a question about one
+  contract; across contracts, 5 turns plus one check per condition. That gives 180 for the smoke set at batch 5 (v5: 166).
+  The warning uses this number, because the worst case (950) would never fit. It only warns; the run still starts.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

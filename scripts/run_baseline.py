@@ -14,6 +14,9 @@ whole pass (pass cost / A and C questions); the whole pass is in "pass_usage".
 --max-cost USD stops the run, resumably and with exit code 1, at the first contract after its total reached the limit.
 The total includes the contracts already in the run's file.
 
+Before it starts (and in the dry run) it prints the API calls left today by the local count (scripts/quota.py), and warns
+if one call per remaining contract doesn't fit.
+
 Dev only until protocol step 4: --corpus test is refused without --i-have-committed-the-decision-criteria.
 """
 
@@ -23,7 +26,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from contract_qa import baseline, cuad
+from contract_qa import baseline, cuad, usage_log
 from contract_qa.budget import Budget, contracts_cost
 from contract_qa.gemini import DEFAULT_MODEL, GeminiClient
 from contract_qa.questions import VERSION as QUESTIONS_VERSION
@@ -72,6 +75,11 @@ def main() -> None:
           f"about {input_est:,.0f} input tokens, est. ${est:.2f} (assumes {OUTPUT_TOKENS_EST} output tokens each)")
     print(f"spent so far ${budget.spent:.4f}; "
           + (f"stops at ${budget.limit:.2f}" if budget.limit else "no cost limit (--max-cost)"))
+    if todo:
+        try:
+            print(usage_log.before_run(args.model, len(todo)))
+        except ValueError as e:
+            parser.error(str(e))
 
     if todo and args.yes:
         client = GeminiClient(args.model, sleep=args.sleep, budget=budget)
