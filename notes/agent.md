@@ -361,6 +361,44 @@ forgotten (v2's A01 diagnosis: the search reached 73 contracts and the model rea
     7 checks, plus 5 single-contract questions at about $0.005 each. That is **about 750 calls and $0.40**. The
     worst case is 4,150 calls and $17.75.
 
+## v4 dev smoke run 0 on A01, and the batch-size replay (2026-12-25)
+
+- **The run.** The first attempt (2026-12-24, 8 workers, 6 s spacing per worker) stopped after 73 judge calls on the
+  free tier's daily request limit (429 RESOURCE_EXHAUSTED). Because 8 workers ran in parallel, the quota error
+  surfaced while 7 other calls were still finishing; all 73 verdicts were cached. The resume (2026-12-25, 2 workers)
+  had the outer model write the same criterion and query word for word, so only the other 27 contracts were judged.
+  The record counts all 102 calls and $0.0513, the same as an uninterrupted run.
+- **The model's check.** Criterion: A01's question wording, as the prompt asks. Query: "assign assignment consent
+  notice third party affiliate". v4 has no example on this topic, so the model built the query from the question.
+  It answered in 2 turns: one check over all 100 contracts, then `final_answer_from_checks [["K1"]]`.
+
+| dev-A01 | F1 | Precision | Recall | Citations correct | Fabricated | Calls | Cost |
+|---|---|---|---|---|---|---|---|
+| agent v2 (smoke run 0) | 0.05 | | 0.03 | 2/2 | 0 | 10 | $0.057 |
+| agent v4, batch 1 | 0.95 | 0.97 | 0.93 | 66/70 | 0 | 102 | $0.051 |
+| baseline v1 (its share of the pass) | 0.97 | 0.97 | 0.97 | 70/73 | 0 | 4 (of 100) | $0.023 (of $0.59) |
+
+- **Errors** (`scripts/diagnose_checks.py`, which uses the dev labels and is diagnosis only):
+  - 5 gold contracts missed: **2 search misses** (no shown chunk overlaps the clause) and **3 reading misses**
+    (the clause was shown and judged "no").
+  - 2 false positives, both on contracts whose clause wasn't shown.
+  - no_match was 0, as expected.
+- **Batch replay** (`scripts/replay_check.py`: K1's criterion, query and chunks, judged again at 5 contracts per
+  call, cache key run "0-replay"):
+
+| K1 judged at | Calls | Cost | Yes | Precision | Recall | Quotes not found | Quote from another contract |
+|---|---|---|---|---|---|---|---|
+| 1 contract per call | 100 | ~$0.049 | 70 | 0.97 | 0.93 | 0 | 0 |
+| 5 contracts per call | 20 | $0.043 | 68 | 0.99 | 0.92 | 1 | 0 |
+
+  The two agree on 98 of 100 verdicts. Batch 5 says no where batch 1 said yes for the
+  INTERNATIONALFASTFOODCORP franchise agreement (in the gold) and the PREMIERBIOMEDICAL IP agreement (not in the
+  gold). No contract got another contract's quote.
+- **Decision (TODO step 5): use 5 contracts per call from now on.** The tokens are about the same, but it makes a
+  fifth of the requests, and the free tier's limit counts requests: a day's quota ran out after about 250. Quality
+  is the same within one replay of one question. This is a small sample, so step 6's runs keep `check_batch` in the
+  record and the directory name (`v4-b5`) to compare against.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

@@ -95,7 +95,7 @@ def main() -> None:
             try:  # the model gets the text only: no qid, categories or gold (qid only keys the check cache)
                 record = agent.answer(q["text"], client, tools, version=args.version, qid=q["qid"])
             except Exception as e:  # noqa: BLE001  the API still failing after retries: stop, resumable
-                print(f"[{i}/{len(todo)}] {q['qid']} stopped: {type(e).__name__}: {str(e)[:300]}")
+                print(f"[{i}/{len(todo)}] {q['qid']} stopped: {type(e).__name__}: {e}")
                 print(f"total ${total:.4f}; {i - 1} written. Run the same command again to resume from {q['qid']}.")
                 raise SystemExit(1) from None
             record = {"qid": q["qid"], "run": args.run, **record}

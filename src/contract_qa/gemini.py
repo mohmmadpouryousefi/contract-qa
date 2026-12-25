@@ -5,7 +5,8 @@
   model can't leave out the tag the scorer's validation needs.
 - Function calling mode ANY: every turn is a tool call, so the conversation ends with final_answer, not prose.
 - The model's own Content objects are kept in the history (they carry thought signatures that must be sent back).
-- 429 and 5xx are retried with waits, as in the extractor's run_extraction.py.
+- 429 and 5xx are retried with waits, as in the extractor's run_extraction.py; so are dropped connections and
+  timeouts (the transport's network, timeout and protocol errors), which once stopped a run at its 56th call.
 """
 
 import copy
@@ -15,11 +16,17 @@ import time
 from google import genai
 from google.genai import errors, types
 
+try:  # google-genai's transport: the httpx2 fork here, httpx elsewhere
+    import httpx2 as _http
+except ImportError:  # pragma: no cover
+    import httpx as _http
+
 from contract_qa.agent import ToolCall, Turn
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 RETRY_CODES = (429, 500, 502, 503, 504)
 RETRY_WAITS = (10, 30, 60, 120)
+TRANSIENT_ERRORS = (_http.TimeoutException, _http.NetworkError, _http.RemoteProtocolError)
 DROP_KEYS = {"title", "discriminator", "default", "exclusiveMinimum", "exclusiveMaximum"}
 
 
@@ -101,8 +108,9 @@ class GeminiClient:
                 if self.sleep:
                     time.sleep(self.sleep)
                 return response
-            except errors.APIError as e:
-                if e.code not in RETRY_CODES or attempt == len(RETRY_WAITS):
+            except (errors.APIError, *TRANSIENT_ERRORS) as e:
+                retryable = not isinstance(e, errors.APIError) or e.code in RETRY_CODES
+                if not retryable or attempt == len(RETRY_WAITS):
                     raise
                 time.sleep(RETRY_WAITS[attempt])
         raise AssertionError("unreachable")

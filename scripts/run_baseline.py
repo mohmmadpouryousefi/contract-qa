@@ -70,7 +70,7 @@ def main() -> None:
                 try:
                     r = baseline.read_contract(client, text)
                 except Exception as e:  # noqa: BLE001  the API still failing after retries: stop, resumable
-                    raise SystemExit(f"[{i}/{len(todo)}] {doc_id} stopped: {type(e).__name__}: {str(e)[:300]}\n"
+                    raise SystemExit(f"[{i}/{len(todo)}] {doc_id} stopped: {type(e).__name__}: {e}\n"
                                      "Run the same command again to continue.") from None
                 checks = baseline.check_quotes(r["verdicts"], text) if r["verdicts"] else {}
                 record = {"doc_id": doc_id, "run": args.run, "model": args.model,
