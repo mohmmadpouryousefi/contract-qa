@@ -736,6 +736,49 @@ call and stops if one differs; all five checks passed this without API calls. Ve
 - **Cost:** up to about $0.36, because every contract now gets a quote and a reason (v5 wrote 21k output tokens on the
   four main checks; c3 may write 52–75k).
 
+## c3 replay: failed its rule, not kept (2026-12-25)
+
+**Negative result.** Check prompt c3 (quote, reason, then the decision) made the checks worse, so v6 keeps c2 and, as the
+rule says, there is no c4.
+
+**The rule (commit 58e9d31, before the replay):** on K1 of A01, A08, A14 and C08 together, c3 is kept if wrong yes answers
+are at most 20 (c2: 29) **and** correct yes answers are at least 124 (c2: 127), counting the ones c3 newly finds.
+
+**The replay is incomplete.** The free tier's daily limit (500 requests per day for this model) stopped it after 64 of 84
+calls, $0.206. The last 20 calls were not made, because they can't change the outcome. The verdicts are kept as they are
+in `data/runs/agent__gemini-3.5-flash-lite__v5-b5/dev_run0_replay_c3_b5.jsonl`.
+
+| K1, c2 → c3 | Judged | Wrong yes | Correct yes | Lost | Gained | F1 |
+|---|---|---|---|---|---|---|
+| A01 | complete | 1 → 1 | 69 → 64 | 5 | 0 | 0.97 → 0.93 |
+| A08 | complete | 8 → 8 | 20 → 17 | 5 | 2 | 0.65 → 0.58 |
+| A14 | complete | 9 → 13 | 17 → 18 | 0 | 1 | 0.69 → 0.67 |
+| **The 3 complete questions** | | **18 → 22** | **106 → 99** | **10** | **3** | |
+| C08 | **incomplete:** 20 of 100 contracts | not scored | not scored | | | |
+| C03 | **incomplete:** not started | not scored | not scored | | | |
+
+**Both conditions fail whatever the missing calls say:**
+
+- **Wrong yes:** the 3 complete questions already have 22, over the limit of 20.
+- **Correct yes:** 99 + at most 24 on C08 = 123, under 124. C08 has 25 gold contracts, and c3 already said no to one of
+  them.
+
+**Why, from c3's reasons.** It got stricter in the wrong places and not in the right ones:
+
+- **Too literal (the 10 lost).** On A01 it rejected flat bans on assignment ("may not be assigned by either party") because
+  they mention no consent. On A08 it rejected exclusive licenses and an exclusive distributor appointment as "not an
+  exclusive dealing commitment", which CUAD labels Exclusivity.
+- **Still accepts related topics (8 added).** On A14 the reason argued for the match: limits on where a manufacturer may
+  produce, a securities offering restriction, and a promise not to merge all became restrictions on business.
+
+**Limits of this result:**
+
+- C03 wasn't replayed, so it is open whether c3 still accepts clauses that allow assignment on a change of control.
+- It is one replay per question. The noise of repeating a check with the same prompt is known only from A01 at another
+  batch size (2 changes of 100, against 7 here).
+
+c3 stays in `checks.py` only so the replay can be reproduced.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the
