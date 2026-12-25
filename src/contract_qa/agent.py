@@ -31,10 +31,10 @@ from contract_qa.tools import CHECK_SPEC, FINAL_FROM_CHECKS_SPEC, TOOL_SPECS, To
 # v5: v4 with check_contracts' retrieval changed only: chunks ranked by BM25, 8 per contract instead of 5
 # (checks.SETTINGS; new check version, so no verdict cache is shared with v4). Prompts, search_clauses and the
 # examples are v4's; the check_contracts description states the new number of passages.
-# v6: v5 with check prompt c3 (quote, reason, then the decision) and a simpler way to combine checks: one check per
-# numbered condition, never a second one for the same condition, no recheck_no_match_of, and final_answer_from_checks
-# takes one check_id per condition. Not the default until c3's replay is scored against its rule (notes/agent.md).
-AGENT_VERSION = "v5"
+# v6: v5 with a simpler way to combine checks: one check per numbered condition, never a second one for the same
+# condition, no recheck_no_match_of, and final_answer_from_checks takes one check_id per condition. The check prompt is
+# v5's: a new one (c3) failed the rule set before its replay (notes/agent.md).
+AGENT_VERSION = "v6"
 MAX_STEPS = 15            # model turns per question
 MAX_INVALID_FINALS = 2    # invalid final answers tolerated (each is sent back with the error)
 MAX_QUOTE_RETRIES = 1     # final answers sent back because a quote isn't in its contract; then accepted as given
@@ -274,7 +274,7 @@ def cost_ceiling_usd(model: str, max_steps: int = MAX_STEPS, version: str = AGEN
         check_system = checks.CHECK_PROMPTS[settings.check_version][0]
         per_contract = (len(check_system) + settings.top_k * (MAX_CHARS + 30) + 300) // 4
         input_tokens += checks.MAX_CHECKS * n_contracts * per_contract
-        output_tokens += checks.MAX_CHECKS * n_contracts * settings.output_tokens_est
+        output_tokens += checks.MAX_CHECKS * n_contracts * checks.OUTPUT_TOKENS_EST
     return cost_usd({"model": model, "input_tokens": input_tokens, "output_tokens": output_tokens,
                      "thinking_tokens": 0})
 

@@ -779,6 +779,17 @@ in `data/runs/agent__gemini-3.5-flash-lite__v5-b5/dev_run0_replay_c3_b5.jsonl`.
 
 c3 stays in `checks.py` only so the replay can be reproduced.
 
+## Agent v6, final before its first run (2026-12-25)
+
+- **v6 = v5 + one check per numbered condition.** Retrieval (BM25, 8 chunks), the check prompt (c2) and the batch size are
+  v5's; a test checks this. The section "Check prompt c3 and agent v6" describes the check changes; its remarks on c3 as v6's prompt, v5 as the
+  default and the $2.00 worst case no longer hold. **v6 is now the default version**, worst case $1.89 per question.
+- **Expected from v5's own checks:** answering from K1 alone would have given A08 F1 0.65 instead of 0.60 and C08 +7
+  instead of +12. A01, A14 and C03 already answered from K1, so v6 has nothing to gain there; their differences will be
+  the outer model's wording and noise.
+- **Smoke run, expected:** about 125–165 requests and $0.28–0.36 (v5: 166 and $0.371), depending mostly on whether the
+  model runs a check for C03's governing law or uses `query_contracts`. Worst case 950 requests and $18.86.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

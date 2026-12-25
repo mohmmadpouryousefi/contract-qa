@@ -46,8 +46,11 @@ class C3Judge(Judge):
         return response
 
 
+C3 = replace(checks.SETTINGS["v5"], check_version="c3")  # only the replay uses c3
+
+
 def v6_tools(judge=None):
-    t = LocalTools(Checker(judge or C3Judge()))
+    t = LocalTools(Checker(judge or Judge()))
     t.begin("dev-A01", checks.SETTINGS["v6"])
     return t
 
@@ -78,8 +81,9 @@ def test_c3_and_v6_share_no_phrase_with_the_templates_and_name_no_category():
 
 def test_c3_keeps_the_reason_and_the_quote_of_a_no_and_c2_does_not():
     judge = C3Judge()
-    t = v6_tools(judge)
-    check(t, 1, query="consent fees")
+    t = LocalTools(Checker(judge))
+    t.begin("dev-A01", C3)
+    t.check_contracts("requires consent", "consent fees")
     rows = {v["doc_id"]: v for v in t.qstate["checks"]["K1"]["verdicts"]}
     assert rows["a"]["status"] == "yes" and rows["a"]["reason"] == "It says so."
     assert rows["c"]["status"] == "no" and rows["c"]["quote"] == "The closest passage." and "quote_status" not in rows["c"]
@@ -101,7 +105,7 @@ def test_v6_answers_with_one_check_per_condition():
         turn(("check_contracts", {"criterion": "subject to change of control", "query": "control", "condition": 2})),
         turn(("final_answer_from_checks", {"kind": "contracts", "check_ids": ["K1", "K2"]})),
     ])
-    t = LocalTools(Checker(C3Judge()))
+    t = LocalTools(Checker(Judge()))
     record = agent.answer("Which contracts ...?", client, t, version="v6", qid="dev-A01")
     assert record["status"] == "ok" and record["final"]["answer"]["doc_ids"] == ["a"]
     assert len(record["final"]["citations"]) == 2  # one quote per condition
@@ -111,7 +115,7 @@ def test_v6_answers_with_one_check_per_condition():
 
 
 def test_a_condition_is_judged_once():
-    judge = C3Judge()
+    judge = Judge()
     t = v6_tools(judge)
     assert check(t, 1)["yes_doc_ids"] == ["a", "b"]
     n = len(judge.calls)
@@ -147,10 +151,11 @@ def test_v6_has_no_recheck_and_no_union():
     assert set(specs["final_answer_from_checks"]["properties"]) == {"kind", "check_ids"}
 
 
-def test_v6_is_v5_apart_from_the_check_tools_and_is_not_the_default_yet():
-    assert agent.AGENT_VERSION == "v5"  # until c3's replay is scored
+def test_v6_is_the_default_and_is_v5_apart_from_how_checks_are_combined():
+    assert agent.AGENT_VERSION == "v6"
     v5, v6 = checks.SETTINGS["v5"], checks.SETTINGS["v6"]
-    assert (v6.ranking, v6.top_k) == (v5.ranking, v5.top_k) and v6.check_version == "c3"
+    assert v6 == replace(v5, one_check_per_condition=True)  # same retrieval and check prompt: c3 wasn't kept
+    assert all(s.check_version != "c3" for s in checks.SETTINGS.values())
     names = {"check_contracts", "final_answer_from_checks"}
     assert [s for s in agent.tool_specs("v6") if s["name"] not in names] == \
         [s for s in agent.tool_specs("v5") if s["name"] not in names]
@@ -186,8 +191,7 @@ def test_a_replay_with_c3_sees_the_recorded_chunks_and_writes_c3_keys(tmp_path):
     rc = script("replay_check")
     recorded, cache = recorded_check(), tmp_path / "replay.jsonl"
     judge = rc.Counting(C3Judge(), ORDER)
-    settings = replace(checks.SETTINGS["v5"], check_version="c3")
-    state = rc.replay(LocalTools(Checker(judge, cache_path=cache, run="0-replay")), "dev-A01", recorded, settings)
+    state = rc.replay(LocalTools(Checker(judge, cache_path=cache, run="0-replay")), "dev-A01", recorded, C3)
     new = state["checks"]["K1"]["verdicts"]
     assert [v.get("chunk_ids") for v in new] == [v.get("chunk_ids") for v in recorded["verdicts"]]
     assert judge.calls == judge.in_order == 3  # a, b, c; d has no matching chunk

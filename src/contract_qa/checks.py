@@ -54,7 +54,8 @@ SCHEMA = {
 }
 
 
-# c3 (agent v6): the judge copies the closest passage first, then says whether it shows every part of the criterion,
+# c3: tried and not kept. Its replay of v5's checks failed the rule set before it (notes/agent.md), so no agent version
+# uses it; it stays so the replay can be reproduced. The judge copies the closest passage first, then says whether it shows every part of the criterion,
 # then decides, so the decision follows from the quote. c1/c2 decided first and quoted afterwards, and accepted passages
 # that were only on the criterion's topic (notes/agent.md). No category names and no examples: tests/test_checks.py.
 SYSTEM_C3 = """You decide whether contracts meet one criterion, from passages of each contract found by a keyword
@@ -108,7 +109,6 @@ class Settings:
     top_k: int          # chunks per contract shown to the judge
     check_version: str  # part of every verdict's cache key: a retrieval or check-prompt change gets a new one
     one_check_per_condition: bool = False     # v6: Tools.check_condition and Tools.answer_from_check_ids
-    output_tokens_est: int = OUTPUT_TOKENS_EST  # per contract, for the cost ceiling only
 
 
 # v5 changes only the retrieval (BM25, 8 chunks); the check prompt is the same, the check version is new, so v4 and
@@ -117,8 +117,8 @@ SETTINGS = {
     "v3": Settings("ts_rank", TOP_K, CHECK_VERSION),
     "v4": Settings("ts_rank", TOP_K, CHECK_VERSION),
     "v5": Settings("bm25", 8, "c2"),
-    # c3 is provisional until its replay is scored against the rule in notes/agent.md; if it isn't kept, "c2".
-    "v6": Settings("bm25", 8, "c3", one_check_per_condition=True, output_tokens_est=250),
+    # v5's retrieval and check prompt; v6 changes how checks are combined (c3 failed its rule, notes/agent.md).
+    "v6": Settings("bm25", 8, "c2", one_check_per_condition=True),
 }
 DEFAULT_SETTINGS = SETTINGS["v4"]
 

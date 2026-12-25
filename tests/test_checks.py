@@ -365,7 +365,6 @@ def test_each_version_retrieves_with_its_own_ranking_and_chunk_count(version, k,
 
 
 def test_v5_changes_only_the_check_retrieval():
-    assert agent.AGENT_VERSION == "v5"
     assert agent.SYSTEM_PROMPTS["v5"] == agent.SYSTEM_PROMPTS["v4"]
     v4, v5 = agent.tool_specs("v4"), agent.tool_specs("v5")
     assert [s for s in v5 if s["name"] != "check_contracts"] == [s for s in v4 if s["name"] != "check_contracts"]
