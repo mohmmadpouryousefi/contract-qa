@@ -684,26 +684,30 @@ recheck; it was a new check on K1's yes contracts.
   schema, and since this version the older versions' check schemas too.
 - **Key order.** The schema sets `propertyOrdering`. The replay counts the responses whose keys really came in that order.
 
-### Rule for keeping c3 (written before the replay)
+### Rule for keeping c3 (final, written before the replay)
 
-The replay judges v5's recorded K1 checks of A01, A08, A14 and C08 again with c3, on exactly the same chunks.
+The replay judges v5's recorded K1 checks again with c3, on exactly the same chunks. c3 is kept if **both** are true on
+K1 of A01, A08, A14 and C08 together:
 
-> c3 is kept if the wrong "yes" answers on K1 of A01, A08, A14 and C08 fall clearly from 29, and at most 3 of the 127
-> correct ones are lost.
+- **wrong "yes" answers: at most 20** (now 29);
+- **correct "yes" answers: at least 124** (now 127), counting the ones c3 newly finds.
 
 | K1 of v5-b5 | A01 | A08 | A14 | C08 | All |
 |---|---|---|---|---|---|
 | Wrong yes | 1 | 8 | 9 | 11 | **29** |
 | Correct yes | 69 | 20 | 17 | 21 | **127** |
 
-- **Lost** = a gold contract that was yes in v5's K1 and is not yes in the replay (no, or no verdict). Gold contracts c3
-  newly finds are reported, but don't offset a loss.
-- **"Clearly" has no number yet.** Proposed: at most 20 wrong yes. To be confirmed before the replay starts. For scale:
-  11 of the 17 on A08 and A14 are debatable labels, which a better prompt may not remove. One replay with an
-  unchanged prompt (v4's A01 at batch 5) removed 1 wrong yes and lost 1 correct one.
-- **Scoring:** `diagnose_checks.py ... dev-A01,dev-A08,dev-A14,dev-C08 --replay <file>` prints both numbers per question and
-  in total. It used to read a replay file without looking at the question id; it now reads only its own question.
-- If c3 isn't kept, v6 goes back to c2 (`checks.SETTINGS["v6"]`) before its first run.
+- **Also reported, not part of the rule:** how many correct answers were lost (a gold contract that was yes in v5's K1 and
+  is not yes in the replay, whether no or no verdict) and how many were gained.
+- **If c3 fails, v6 uses the old check prompt c2.** No c4 is written.
+- **C03's K1 is replayed too and reported separately** (20 contracts, 4 calls). It doesn't count for the rule. It shows
+  whether c3 still accepts clauses that allow assignment on a change of control, as 3 of v5's 6 wrong yes did.
+- **For scale:** 11 of the 17 wrong yes on A08 and A14 are debatable labels, which a better prompt may not remove. One
+  replay with an unchanged prompt (v4's A01 at batch 5) removed 1 wrong yes and lost 1 correct one.
+- **Scoring:** `diagnose_checks.py ... dev-A01,dev-A08,dev-A14,dev-C08 --replay <file>` prints these numbers per question
+  and in total. It used to read a replay file without looking at the question id; it now reads only its own question.
+- An earlier version of this rule (commit fe065f6) left "clearly" open and limited losses to 3 without counting gains. It
+  was replaced by this one before any c3 call.
 
 ### Agent v6 = v5 + c3 (if kept) + one check per condition
 
@@ -724,12 +728,13 @@ The replay judges v5's recorded K1 checks of A01, A08, A14 and C08 again with c3
 ### The replay (not started)
 
 `replay_check.py` now takes several questions and `--check-version`. It compares the chunk_ids with the record before any
-call and stops if one differs; all four checks passed this without API calls. Verdicts go to the new file
+call and stops if one differs; all five checks passed this without API calls. Verdicts go to the new file
 `dev_run0_replay_c3_b5.jsonl` next to v5's record.
 
-- **Calls:** 80 (4 checks, 20 each at 5 contracts per call), more only if a call has to be retried.
-- **Cost:** about $0.28–0.34: 496k input tokens, and 52–75k output tokens (v5 wrote 21k), because every contract now gets
-  a quote and a reason.
+- **Calls:** 84 at 5 contracts per call (20 each for A01, A08, A14 and C08, and 4 for C03), more only if a call has to be
+  retried.
+- **Cost:** up to about $0.36, because every contract now gets a quote and a reason (v5 wrote 21k output tokens on the
+  four main checks; c3 may write 52–75k).
 
 ## Cost
 
