@@ -574,6 +574,100 @@ calls are C08's third check.
     - no union across checks of the same criterion for a count;
     - a recheck that re-judges "no" contracts.
 
+## v5 smoke run 0: misses and wrong yes answers (2026-12-25, no API calls)
+
+The same records as the section above, no new run. Scores are in the table there. `scripts/diagnose_checks.py` now
+counts gold contracts a check never covered on their own (it called them reading misses, e.g. 15 instead of 1 for
+v5's A08 K2), prints the wrong yes verdicts, and adds a table for the final answer. The K1 numbers above don't change.
+
+**Final answers, v4-b5 → v5-b5.** Not covered = the check the answer used never looked at that contract.
+
+| Question | Gold | Search misses | Reading misses | Not covered | Wrong yes |
+|---|---|---|---|---|---|
+| A01 Anti-Assignment | 73 | 5 → 1 | 2 → 3 | 0 → 0 | 1 → 1 |
+| A08 Exclusivity | 34 | 11 → 2 | 2 → 1 | 0 → 14 | 8 → 6 |
+| A14 Non-Compete | 23 | 8 → 4 | 1 → 2 | 0 → 0 | 7 → 9 |
+| C03 NY law + Change of Control | 5 | 1 → 0 | 0 → 0 | 0 → 0 | 5 → 6 |
+| C08 count IP Ownership | 25 | 8 → 1 | 2 → 0 | 0 → 0 | 3 → 13 |
+
+v5 answered A08 from K2, which only covered K1's 28 yes contracts; the 14 not covered are K1's misses (9 search, 5
+reading; K1 had 8 wrong yes). C08 is the union of K1 (4 search, 0 reading, 11 wrong yes) and K3 (3, 3, 5).
+
+### Wrong yes quotes on A08 and A14
+
+Each quote was read in its contract. This is one reader's opinion, made knowing the label. **No label was changed**, and
+the scores stand. *Misread* = the quote doesn't show the criterion. *Debatable* = the quote fits the wording of CUAD's
+definition, so the label can be questioned.
+
+**A08 Exclusivity:** 13 contracts, 5 misread and 8 debatable.
+
+| Contract | In the answer of | The quote says | Judgement |
+|---|---|---|---|
+| ABILITYINC services | v4 | the assigned staff work only for the recipient | misread: staffing; the provider may serve others |
+| ANIXABIOSCIENCES collaboration | v4, v5 | OntoChem won't work on any Target alone or with a third party | debatable; labelled Non-Compete |
+| AlliedEsports content license | v5 | WPT won't give a similar license to a Zynga competitor | debatable; labelled Non-Compete |
+| CYBERIANOUTPOST promotion | v5 K1 only | CNET signs at most two other such retailers; section titled "Exclusivity" | debatable: partial; labelled Non-Compete |
+| INTERNATIONALFASTFOOD franchise | v4 | franchisee buys only from suppliers BKC approves | misread: not a commitment to buy from BKC |
+| INTERSECTENT supply | v4, v5 | buys "[*] of its annual API requirement" from Hovione | debatable: a requirements commitment, share redacted |
+| InmodeLtd manufacturing | v5 K1 only | contractor won't develop any Product on its own account | misread: a ban on competing, not on dealing with others; labelled Non-Compete |
+| KUBIENT services | v4 | customer won't work with third parties met through Kubient | debatable: a ban on working with others, meant as non-circumvention |
+| Magenta manufacturing | v5 | Bachem won't sell [***] to any third party without consent | debatable: fits the definition directly, likely a missed label |
+| NICELTD outsourcing | v4 | the contractor gets no exclusive rights | misread: says the opposite |
+| ScansourceInc distributor | v4 | software may only be used with Cisco equipment | misread: a license restriction |
+| SightLife marketing | v4, v5 | "Exclusivity: Surgical shall not … sell any products for any third party" that compete | debatable; labelled Non-Compete |
+| WPPPLC service agreement | v5 | executive won't work for competing businesses or serve clients in competition | debatable; labelled Non-Compete |
+
+**A14 Non-Compete:** 10 contracts, 5 misread, 4 debatable, and NETGEAR with a different quote in each version.
+
+| Contract | In the answer of | The quote says | Judgement |
+|---|---|---|---|
+| BABCOCK_WILCOX IP agreement | v4, v5 | Steam Book content may not be used in a competing publication | misread: a condition on licensed content |
+| ConformisInc development | v4 | only the heading "RESTRICTIVE COVENANT 4.1 Exclusivity" | debatable: the clause bars developing for third parties in orthopedics until 2032; labelled Exclusivity. The quote itself shows nothing |
+| INTRICONCORP alliance | v5 | software sold only on ON Semiconductor hardware | misread: ties a product to a platform |
+| MEDIWOUND supply | v4, v5 | CBC won't supply bromelain for products competing with MediWound's | debatable; the same words are labelled Exclusivity |
+| NETGEAR distributor | v4 / v5 | v4: no reverse engineering. v5: no distribution outside the US | v4 misread; v5 debatable: "operate in a certain geography" |
+| NICELTD outsourcing | v5 | the dedicated production space makes no competing products | misread: about one room, not the contractor's business |
+| ON2TECHNOLOGIES support | v5 | confidential information not used for a competitive product | misread: confidentiality |
+| TodosMedical reseller | v4, v5 | reseller won't sell competing products or serve Todos's competitors | debatable: fits the definition directly, likely a missed label |
+| VIVINT SOLAR non-competition amendment | v4, v5 | a recital naming the old non-competition agreement | misread: this amendment deletes the non-competition section |
+| XLITECHNOLOGIES alliance | v4, v5 | client won't compete with the exclusive rights granted | debatable |
+
+Per final answer: v4 7 misread and 8 debatable of 15; v5 5 misread (all on A14) and 10 debatable of 15.
+
+- **The two categories overlap.** For 6 of the 13 A08 contracts the quoted text itself is labelled Non-Compete, and for
+  MEDIWOUND's A14 quote it is labelled Exclusivity. The baseline said yes to 7 of the 13 A08 contracts too, so this
+  limits both systems. A better judge can't remove these without learning CUAD's labelling habits.
+- **Reading misses, v5 K1.** The 2 on A14 (FuseMedical, Phasebio) are plain non-competes. On A08, 3 of 5 are exclusive
+  licenses or rights (Aimmune, Babcock, IGENE), which CUAD labels Exclusivity but the question's wording doesn't name.
+- **C08 and C03 (v5, quotes only, not read in context).** Of C08's 13 wrong yes, at least 7 quotes are not about one
+  party's creation becoming the other's: a party keeps its own marks or inventions (Creditcards.com, Harpoon, NETGEAR,
+  NICE, Opera), estate assets go to a buyer (BonTon), or a box of gift cards changes hands (LoyaltyPoint). Of C03's 6, 3
+  *allow* assignment on a change of control (Magenta, On2, Rare Element). The judge matches the topic, not the
+  criterion.
+
+**Correction to the section above:** it blames "the judge's false positives" for all of A08, A14 and C08. On A08 and A14,
+10 of v5's 15 are debatable labels; the clear judge errors are on A14, C08 and C03. It also calls A08's second check a
+recheck; it was a new check on K1's yes contracts.
+
+### Recommended next step: a better check prompt (not started)
+
+- **The error it targets:** the judge says yes to passages on the right topic that don't meet the criterion. The prompt
+  should say that the quote alone must show the criterion, and that a heading, a recital, a permission, an exception or
+  a party keeping its own rights is not enough.
+- **Why before the full dev runs:**
+  - v5 is at or below the baseline on all 5 cross-contract smoke questions, so 3 full runs would mostly measure known errors.
+  - From the smoke averages, one full dev run is about 1,000 requests and $2.10, so three are about 3,000 and $6.40, which
+    is many days on the free tier. They would have to be repeated after any prompt change.
+  - A check prompt can be tested alone by replaying v5's recorded K1 checks with the same passages: 84 requests, about
+    $0.25 for A01, A08, A14, C03 and C08.
+- **What it can't fix.** With the reading misses and misreads of v5's K1 checks all fixed, F1 would be 0.99 (A01), 0.76
+  (A08) and 0.83 (A14), a mean of 0.86 against the baseline's 0.84. That is an upper limit on dev, not a forecast. Search
+  misses and debatable labels stay.
+- **The other known loss:** answering A08 from K1 gives F1 0.65 instead of 0.60, and answering C08 from K1 gives +7
+  instead of +12. One check per condition belongs in the same new version.
+- **Risks to watch in the replay:** a stricter prompt can lose recall, and one replay doesn't measure run-to-run noise. The
+  prompt must stay general: no wording from the question templates or category definitions.
+
 ## Cost
 
 **Measured on the smoke set:** $0.004–0.006 per single-contract question, and $0.023 (v1) and $0.057 (v2) for the

@@ -5,8 +5,10 @@
 
 For each contract of an A or C-set question's check verdicts: is it in the gold, did one of the chunks shown to the
 judge overlap a gold span of the question's categories (the clause "reached" the model), and what did the judge say.
-A missed gold contract is a search miss (its clause was never shown) or a reading miss (shown, judged no). Dev only:
-this reads labels, so it is diagnosis, never part of a system. No API calls.
+A missed gold contract is a search miss (its clause was never shown), a reading miss (shown, judged no), or was not
+covered by the check at all (a check on some contracts only). The last table does the same for the final answer, over
+the checks it used. --wrong-yes lists the quotes of the yes verdicts outside the gold. Dev only: this reads labels, so
+it is diagnosis, never part of a system. No API calls.
 """
 
 import argparse
@@ -25,6 +27,7 @@ def main() -> None:
     parser.add_argument("record", type=Path)
     parser.add_argument("qid")
     parser.add_argument("--replay", type=Path, help="a replay_check.py verdict file to score the same way")
+    parser.add_argument("--wrong-yes", action="store_true", help="list the quotes of yes verdicts outside the gold")
     args = parser.parse_args()
 
     rec = next(json.loads(line) for line in args.record.read_text(encoding="utf-8").splitlines()
@@ -35,6 +38,7 @@ def main() -> None:
     ids = set(json.loads(SPLIT.read_text(encoding="utf-8"))[corpus])
     contracts = {c.doc_id: c for c in cuad.load_contracts() if c.doc_id in ids}
     gold = set(q["gold"].get("doc_ids") or q["meta"]["members"])  # C-count: the counted members
+    ignore = set(q["gold"].get("ignore") or [])
     with db.reader_conn(corpus) as conn:
         chunk_text = dict(conn.execute("SELECT chunk_id, text FROM chunks").fetchall())
 
@@ -63,14 +67,33 @@ def main() -> None:
         for (g, r, s), n in sorted(rows.items()):
             print(f"| {g} | {r} | {s} | {n} |")
         missed = [d for d in gold if verdicts.get(d, {}).get("status") != "yes"]
-        search = sum(verdicts[d]["status"] == "no_match" or not reached(d, verdicts[d]["chunk_ids"])
-                     for d in missed if d in verdicts)
+        covered = [d for d in missed if d in verdicts]
+        search = sum(verdicts[d]["status"] == "no_match" or not reached(d, verdicts[d]["chunk_ids"]) for d in covered)
         print(f"\nmissed gold contracts: {len(missed)} = search {search} (clause never shown) + reading "
-              f"{len(missed) - search} (shown, judged no or failed)\n")
+              f"{len(covered) - search} (shown, judged no or failed) + not covered {len(missed) - len(covered)}")
+        wrong = sorted(yes - gold - ignore)
+        print(f"wrong yes: {len(wrong)}\n")
+        if args.wrong_yes:
+            for d in wrong:
+                print(f"- {d}: {verdicts[d].get('quote')!r}")
+            print()
 
     for check_id, check in rec.get("checks", {}).items():
         table(f"{args.qid} {check_id} ({check['criterion'][:60]!r} / {check['query']!r})",
               {v["doc_id"]: v for v in check["verdicts"]})
+    finals = [t["args"]["conditions"] for t in rec["trace"] if t["tool"] == "final_answer_from_checks"]
+    if finals and len(finals[-1]) == 1:  # one condition: the union of its checks
+        merged = {}
+        for check_id in finals[-1][0]:
+            for v in rec["checks"][check_id]["verdicts"]:
+                old = merged.get(v["doc_id"])
+                if old is None:
+                    merged[v["doc_id"]] = dict(v)
+                    continue
+                chunk_ids = (old.get("chunk_ids") or []) + (v.get("chunk_ids") or [])
+                merged[v["doc_id"]] = {**(old if old["status"] in ("yes", "no") and v["status"] != "yes" else v),
+                                       "chunk_ids": chunk_ids}
+        table(f"{args.qid} final answer, from {' or '.join(finals[-1][0])}", merged)
     if args.replay:
         check = rec["checks"]["K1"]
         shown = {v["doc_id"]: v for v in check["verdicts"]}
